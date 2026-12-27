@@ -9,13 +9,16 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from .design import BuildRequest, DesignRequest, Requirements, catalogue, pending_installations, validate
+from .design import (
+    BuildRequest, DesignRequest, Requirements, budget_guidance,
+    catalogue, pending_installations, validate,
+)
 from .evaluation import available_runs, evaluate, latest, load_run, select_scenarios
 from .intake import CustomerRequestInput, analyze_customer_request
-from .llm import Provider, fix_draft_design, generate_designs, parse_requirements_prompt
+from .llm import Provider, copilot_design, fix_draft_design, generate_designs, parse_requirements_prompt
 from .placement import (
-    ConfirmationRequest, PlacementOption, PlacementRequest, RackPlacement,
-    confirm_position, diagnose_placement, rank_placements, read_floor, read_site_evidence,
+    ConfirmationRequest, PlacementOption, PlacementRequest, RackPlacement, SiteEvidence, UtilityEvidence,
+    apply_allocations, confirm_position, diagnose_placement, rank_placements, read_floor, read_site_evidence,
 )
 from . import projects
 from .scenarios import scenarios
@@ -30,22 +33,77 @@ def health() -> dict:
 
 
 @app.get("/api/floor")
-def floor() -> dict:
-    site = read_floor()
+def floor(exclude_project_id: str | None = None) -> dict:
+    raw = read_floor()
+    allocations = projects.all_allocations(exclude_owner_id=exclude_project_id)
+    site = apply_allocations(raw, allocations)
+    site["allocations"] = allocations
     try:
-        evidence = read_site_evidence(site)
+        evidence = read_site_evidence(raw)
         site["evidence_source"] = evidence.source if evidence else None
+        site["evidence_count"] = len(evidence.positions) if evidence else 0
     except (OSError, ValueError):
         site["evidence_source"] = None
+        site["evidence_count"] = 0
         site["evidence_error"] = "The configured site evidence could not be loaded."
     return site
 
 
+@app.get("/api/floor/allocations")
+def floor_allocations() -> dict:
+    return {"allocations": projects.all_allocations()}
+
+
+class EvidenceUpsertRequest(UtilityEvidence):
+    source: str = Field(default="STDC Site Survey", min_length=1, max_length=160)
+
+
+@app.get("/api/floor/evidence")
+def list_floor_evidence() -> dict:
+    raw = read_floor()
+    db_records = projects.all_site_evidence()
+    try:
+        effective = read_site_evidence(raw)
+        source = effective.source if effective else None
+    except (OSError, ValueError):
+        source = None
+    return {"source": source, "positions": db_records}
+
+
+@app.put("/api/floor/evidence/{position_id}")
+def save_floor_evidence(position_id: str, payload: EvidenceUpsertRequest) -> dict:
+    known = {item["externalCode"] for item in read_floor()["objects"] if item["kind"] in {"rack", "rack_space"}}
+    if position_id not in known:
+        raise HTTPException(404, f"Unknown STDC position: {position_id}.")
+    record = projects.upsert_site_evidence(position_id, payload.model_dump())
+    return {"position_id": position_id, "evidence": record}
+
+
+@app.post("/api/floor/evidence/bulk")
+def bulk_save_floor_evidence(payload: SiteEvidence) -> dict:
+    known = {item["externalCode"] for item in read_floor()["objects"] if item["kind"] in {"rack", "rack_space"}}
+    if not payload.positions.keys() <= known:
+        raise HTTPException(422, "Site evidence references positions outside the STDC layout.")
+    count = projects.bulk_upsert_site_evidence(
+        {pos: ev.model_dump() for pos, ev in payload.positions.items()},
+        payload.source,
+    )
+    return {"updated": count, "source": payload.source}
+
+
+@app.delete("/api/floor/evidence/{position_id}")
+def remove_floor_evidence(position_id: str) -> dict:
+    if not projects.delete_site_evidence(position_id):
+        raise HTTPException(404, "No site evidence record found for this position.")
+    return {"deleted": True}
+
+
 @app.post("/api/floor/positions", response_model=list[PlacementOption])
 def positions(request: PlacementRequest) -> list[PlacementOption]:
-    site = read_floor()
+    raw = read_floor()
+    site = apply_allocations(raw, projects.all_allocations(exclude_owner_id=request.exclude_project_id))
     try:
-        evidence = read_site_evidence(site)
+        evidence = read_site_evidence(raw)
     except (OSError, ValueError) as exc:
         raise HTTPException(503, "The configured site evidence could not be loaded.") from exc
     try:
@@ -56,9 +114,10 @@ def positions(request: PlacementRequest) -> list[PlacementOption]:
 
 @app.post("/api/floor/diagnose")
 def diagnose(request: PlacementRequest) -> dict:
-    site = read_floor()
+    raw = read_floor()
+    site = apply_allocations(raw, projects.all_allocations(exclude_owner_id=request.exclude_project_id))
     try:
-        evidence = read_site_evidence(site)
+        evidence = read_site_evidence(raw)
     except (OSError, ValueError) as exc:
         raise HTTPException(503, "The configured site evidence could not be loaded.") from exc
     try:
@@ -69,9 +128,10 @@ def diagnose(request: PlacementRequest) -> dict:
 
 @app.post("/api/floor/confirm", response_model=RackPlacement)
 def confirm(request: ConfirmationRequest) -> RackPlacement:
-    site = read_floor()
+    raw = read_floor()
+    site = apply_allocations(raw, projects.all_allocations(exclude_owner_id=request.exclude_project_id))
     try:
-        evidence = read_site_evidence(site)
+        evidence = read_site_evidence(raw)
     except (OSError, ValueError) as exc:
         raise HTTPException(503, "The configured site evidence could not be loaded.") from exc
     try:
@@ -79,7 +139,7 @@ def confirm(request: ConfirmationRequest) -> RackPlacement:
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     if placement is None:
-        raise HTTPException(409, "This location is unavailable or leaves no suitable set of positions for the design.")
+        raise HTTPException(409, "This location is unavailable, reserved by another project, or leaves no suitable set of positions.")
     return placement
 
 
@@ -98,7 +158,10 @@ def list_projects() -> list[dict]:
 
 @app.post("/api/projects", status_code=201)
 def create_project(state: projects.ProjectState) -> dict:
-    return projects.create(state)
+    try:
+        return projects.create(state)
+    except projects.ProjectConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @app.get("/api/projects/{project_id}")
@@ -134,7 +197,10 @@ def list_colocations() -> list[dict]:
 
 @app.post("/api/colocation/reservations", status_code=201)
 def create_colocation(state: projects.ColocationReservationState) -> dict:
-    return projects.create_colocation(state)
+    try:
+        return projects.create_colocation(state)
+    except projects.ProjectConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @app.get("/api/colocation/reservations/{reservation_id}")
@@ -234,6 +300,11 @@ async def parse_brief(request: PromptBriefRequest) -> dict:
         raise HTTPException(502, "The configured AI provider could not parse this workload brief.") from exc
 
 
+@app.post("/api/requirements/estimate")
+async def estimate_budget(requirements: Requirements) -> dict:
+    return await asyncio.to_thread(budget_guidance, requirements)
+
+
 @app.post("/api/intake/analyze")
 async def intake_analyze(request: CustomerRequestInput) -> dict:
     try:
@@ -250,6 +321,21 @@ async def fix_draft(request: DesignRequest) -> dict:
         raise HTTPException(422, str(exc)) from exc
     except httpx.HTTPError as exc:
         raise HTTPException(502, "The configured AI provider could not repair this draft.") from exc
+
+
+class CopilotRequest(DesignRequest):
+    instruction: str = Field(min_length=2, max_length=600)
+    history: list[dict] = Field(default_factory=list)
+
+
+@app.post("/api/designs/copilot")
+async def rack_copilot(request: CopilotRequest) -> dict:
+    try:
+        return await copilot_design(
+            request.requirements, request.design, request.instruction, request.history
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 @app.post("/api/designs/build")

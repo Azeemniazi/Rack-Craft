@@ -1,7 +1,20 @@
 import React, { useMemo } from 'react';
 import { RackHall3D } from './stdc/RackHall3D';
 
-export default function Hall3D({ floor, suggestions, placed, filters, selectedId, cameraFocusIds = [], cleanFocus = true, onSelect, resetKey }) {
+export default function Hall3D({
+  floor,
+  suggestions,
+  placed,
+  filters,
+  selectedId,
+  cameraFocusIds = [],
+  cleanFocus = true,
+  heatmapMode = false,
+  rackPowerMap = {},
+  rackConfigs = {},
+  onSelect,
+  resetKey,
+}) {
   const twin = useMemo(() => {
     const objects = floor.objects.map(object => ({
       ...object,
@@ -12,7 +25,7 @@ export default function Hall3D({ floor, suggestions, placed, filters, selectedId
       kind: object.kind === 'rack_space' && placed[object.externalCode] ? 'rack' : object.kind,
       source: floor.source,
       rackNumber: null,
-      customer: null,
+      customer: object.allocatedBy || null,
       verified: false,
     }));
     const pods = [...new Set(objects.map(o => o.podCode))].sort().map(code => ({
@@ -40,6 +53,9 @@ export default function Hall3D({ floor, suggestions, placed, filters, selectedId
           selected={selected}
           filters={filters}
           cleanFocus={cleanFocus}
+          heatmapMode={heatmapMode}
+          rackPowerMap={rackPowerMap}
+          rackConfigs={rackConfigs}
           cameraFocusRackIds={cameraFocusIds}
           cameraPresetKey={resetKey}
           allocation={{
@@ -56,7 +72,7 @@ export default function Hall3D({ floor, suggestions, placed, filters, selectedId
         />
       </div>
       <div className="asset-credit">
-        <span>Drag to orbit · Scroll to zoom · Emerald = AI suggested · Blue = Confirmed</span>
+        <span>Drag to orbit · Scroll to zoom{heatmapMode ? ' · Thermal density overlay active' : ''}</span>
         <a href="/models/ASSET-LICENSES.md">Model credits</a>
       </div>
     </div>

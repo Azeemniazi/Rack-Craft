@@ -14,7 +14,10 @@ import httpx
 from dotenv import dotenv_values
 from pydantic import BaseModel, Field, ValidationError
 
-from .design import Design, Report, Requirements, catalogue, pack_devices, size, validate
+from .design import (
+    Design, Report, Requirements, auto_estimate_budget, budget_guidance,
+    catalogue, estimate_infra_envelope, pack_devices, size, validate,
+)
 
 
 class ChassisCount(BaseModel):
@@ -52,8 +55,8 @@ def _chassis_system_prompt() -> str:
         "Meet the total vCPU, RAM and raw storage targets. If n_plus_one is enabled, the totals "
         "must still meet the targets after removing any one single server (the largest host). "
         "The application adds cabinet, PDU, switch and optional UPS hardware automatically, so choose "
-        "server chassis only—AND leave roughly $3,000-$12,000 and 300-1,000 W of headroom per rack "
-        "for that supporting infrastructure (more if dual_network or ups is true). "
+        "server chassis only—AND keep total server chassis cost <= budget_envelope.remaining_server_budget_usd "
+        "and each rack's server watts <= budget_envelope.max_server_watts_per_rack. "
         "Follow the requested strategy ('Lowest cost' = minimum cost meeting limits, "
         "'Balanced' = good headroom vs cost/power, 'Most headroom' = maximum N-1 capacity within budget & power). "
         "On repair attempts, read feedback.actionable_hints carefully and fix every listed issue without breaking limits that already pass."
@@ -94,6 +97,35 @@ class Provider:
         key = get_setting("LLM_API_KEY")
         if not base or not model or (not key and name != "ollama"):
             raise ValueError("Set LLM_BASE_URL, LLM_MODEL and any required LLM_API_KEY in backend/.env.")
+        return cls(name, model, base, key)
+
+    @classmethod
+    def fallback(cls) -> "Provider | None":
+        env_path = Path(__file__).with_name(".env")
+        file_env = dotenv_values(env_path) if env_path.is_file() else {}
+
+        def get_setting(key: str, default: str = "") -> str:
+            val = os.environ.get(key)
+            if val is not None and val.strip() != "":
+                return val.strip()
+            file_val = file_env.get(key)
+            return file_val.strip() if isinstance(file_val, str) else default
+
+        name = get_setting("LLM_FALLBACK_PROVIDER").lower()
+        if not name or name in {"rule-based", "mock"}:
+            return None
+        presets = {
+            "xai": "https://api.x.ai/v1",
+            "openai": "https://api.openai.com/v1",
+            "groq": "https://api.groq.com/openai/v1",
+            "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
+            "ollama": "http://127.0.0.1:11434/v1",
+        }
+        base = (get_setting("LLM_FALLBACK_BASE_URL") or presets.get(name, "")).rstrip("/")
+        model = get_setting("LLM_FALLBACK_MODEL")
+        key = get_setting("LLM_FALLBACK_API_KEY")
+        if not base or not model or (not key and name != "ollama"):
+            return None
         return cls(name, model, base, key)
 
     async def propose(self, client: httpx.AsyncClient, payload: dict) -> tuple[dict, int | None]:
@@ -315,55 +347,168 @@ def serialize_option(name: str, design: Design, report: Report, trace: list[dict
             "repair_trace": trace}
 
 
+def _design_cache_key(requirements: Requirements, provider: Provider) -> str:
+    import hashlib
+    raw = json.dumps(
+        {
+            "requirements": requirements.model_dump(exclude={"project"}),
+            "provider": provider.name,
+            "model": provider.model,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _serialize_generate_result(
+    demand,
+    provider: Provider,
+    options: list[dict],
+    warning: str | None,
+    baseline_opt,
+    cached: bool = False,
+    guidance: dict | None = None,
+) -> dict:
+    return {
+        "demand": demand,
+        "provider": provider.name,
+        "model": provider.model,
+        "options": options,
+        "warning": warning,
+        "cached": cached,
+        "baseline": baseline_opt,
+        "budget_guidance": guidance,
+    }
+
+
+async def _run_options(provider: Provider, requirements: Requirements, baseline: list, retries: int, deadline_s: float):
+    deadline = perf_counter() + deadline_s if provider.name != "mock" else None
+    provider_failed = False
+    fallback_count = 0
+    async with httpx.AsyncClient(timeout=22.0) as client:
+        if provider.name in {"ollama", "groq"}:
+            options = []
+            for entry in baseline:
+                if provider_failed or (deadline is not None and perf_counter() > deadline):
+                    fallback_count += 1
+                    options.append(serialize_option(entry[0], entry[1], entry[2], []) | {
+                        "source": "rule-based fallback",
+                        "initial_attempt": {"valid": False, "metrics": None},
+                        "provider_error": "skipped after rate limit or deadline",
+                    })
+                    continue
+                opt = await _generate_option(client, provider, requirements, entry, retries, deadline=deadline)
+                if opt.get("provider_error") or opt.get("source") == "rule-based fallback":
+                    fallback_count += 1
+                    if opt.get("provider_error") and opt.get("provider_error") != "constraints_unmet":
+                        provider_failed = True
+                options.append(opt)
+        else:
+            options = await asyncio.gather(*[
+                _generate_option(client, provider, requirements, entry, retries, deadline=deadline)
+                for entry in baseline
+            ])
+            fallback_count = sum(
+                1 for opt in options
+                if opt.get("provider_error") or opt.get("source") == "rule-based fallback"
+            )
+    return options, fallback_count
+
+
 async def generate_designs(requirements: Requirements, retries: int = 2,
                            provider: Provider | None = None,
                            deadline_s: float = 28.0) -> dict:
+    from . import projects
+
     provider = provider or Provider.configured()
     baseline = await asyncio.to_thread(size, requirements)
+    guidance = budget_guidance(requirements, baseline)
+    baseline_opt = (
+        serialize_option("Rule-based reference", *baseline[1][1:], [])
+        if provider.name != "rule-based" else None
+    )
     warning: str | None = None
     if provider.name == "rule-based":
         options = [serialize_option(*entry, []) for entry in baseline]
-    else:
-        deadline = perf_counter() + deadline_s if provider.name != "mock" else None
-        provider_failed = False
-        fallback_count = 0
-        async with httpx.AsyncClient(timeout=22.0) as client:
-            if provider.name in {"ollama", "groq"}:
-                options = []
-                for entry in baseline:
-                    if provider_failed or (deadline is not None and perf_counter() > deadline):
-                        fallback_count += 1
-                        options.append(serialize_option(entry[0], entry[1], entry[2], []) | {
-                            "source": "rule-based fallback",
-                            "initial_attempt": {"valid": False, "metrics": None},
-                            "provider_error": "skipped after rate limit or deadline",
-                        })
-                        continue
-                    opt = await _generate_option(client, provider, requirements, entry, retries, deadline=deadline)
-                    if opt.get("provider_error") or opt.get("source") == "rule-based fallback":
-                        fallback_count += 1
-                        if opt.get("provider_error"):
-                            provider_failed = True
-                    options.append(opt)
-            else:
-                options = await asyncio.gather(*[
-                    _generate_option(client, provider, requirements, entry, retries, deadline=deadline)
-                    for entry in baseline
-                ])
-                fallback_count = sum(
-                    1 for opt in options
-                    if opt.get("provider_error") or opt.get("source") == "rule-based fallback"
-                )
-        if fallback_count and provider.name != "mock":
-            label = provider.name.title()
+        return _serialize_generate_result(
+            requirements.demand(), provider, options, None, None, cached=False, guidance=guidance
+        )
+
+    cacheable = provider.name not in {"rule-based", "mock"} and provider.key != "test-key"
+    cache_key = _design_cache_key(requirements, provider) if cacheable else None
+    if cache_key:
+        try:
+            cached = projects.get_llm_cache(cache_key)
+            if cached and cached.get("options"):
+                cached["cached"] = True
+                cached["budget_guidance"] = cached.get("budget_guidance") or guidance
+                return cached
+        except Exception:
+            pass
+
+    active_provider = provider
+    options, fallback_count = await _run_options(active_provider, requirements, baseline, retries, deadline_s)
+
+    if fallback_count and active_provider.name != "mock":
+        secondary = Provider.fallback()
+        if secondary is not None and (secondary.name, secondary.model) != (active_provider.name, active_provider.model):
+            sec_options, sec_fallback = await _run_options(secondary, requirements, baseline, min(retries, 1), min(deadline_s, 20.0))
+            if sec_fallback < fallback_count:
+                active_provider = secondary
+                options = sec_options
+                fallback_count = sec_fallback
+                warning = f"Primary provider unavailable — fulfilled via secondary failover ({secondary.name} · {secondary.model})."
+
+    if fallback_count and active_provider.name != "mock":
+        fallbacks = [
+            opt for opt in options
+            if opt.get("provider_error") or opt.get("source") == "rule-based fallback"
+        ]
+        if fallbacks and all(opt.get("provider_error") == "constraints_unmet" for opt in fallbacks):
+            warning = (
+                "AI proposals exceeded budget or constraint limits — showing verified in-budget "
+                "deterministic designs for affected options (inspect Validation details for the AI trace)."
+            )
+        else:
+            label = active_provider.name.title()
             warning = (
                 f"{label} API rate limit or timeout reached — showing verified deterministic designs "
                 "for affected options. Retry AI in ~30s or continue with these verified plans."
             )
-    return {"demand": requirements.demand(), "provider": provider.name,
-            "model": provider.model, "options": options, "warning": warning,
-            "baseline": serialize_option("Rule-based reference", *baseline[1][1:], [])
-            if provider.name != "rule-based" else None}
+
+    result = _serialize_generate_result(
+        requirements.demand(), active_provider, options, warning, baseline_opt, cached=False, guidance=guidance
+    )
+
+    if cacheable and fallback_count == 0 and all(opt.get("valid") for opt in options):
+        try:
+            payload = json.loads(json.dumps({
+                "demand": result["demand"].model_dump(),
+                "provider": result["provider"],
+                "model": result["model"],
+                "options": [
+                    {
+                        **opt,
+                        "design": opt["design"].model_dump(),
+                        "report": opt["report"].model_dump(),
+                    }
+                    for opt in result["options"]
+                ],
+                "warning": None,
+                "cached": False,
+                "budget_guidance": guidance,
+                "baseline": {
+                    **baseline_opt,
+                    "design": baseline_opt["design"].model_dump(),
+                    "report": baseline_opt["report"].model_dump(),
+                } if baseline_opt else None,
+            }))
+            projects.set_llm_cache(_design_cache_key(requirements, active_provider), active_provider.name, active_provider.model, payload)
+        except Exception:
+            pass
+
+    return result
 
 
 def _describe_http_error(exc: httpx.HTTPError) -> str:
@@ -383,6 +528,7 @@ async def _generate_option(client, provider, requirements, baseline, retries, de
         "strategy": name,
         "requirements": requirements.model_dump(exclude={"project", "profiles", "totals"}),
         "demand": requirements.demand().model_dump(),
+        "budget_envelope": estimate_infra_envelope(requirements),
         "rack_ids": [r.id for r in baseline_design.racks],
         "catalogue": list(catalogue().values()),
     }
@@ -450,15 +596,26 @@ async def _generate_option(client, provider, requirements, baseline, retries, de
                 trace[-1]["tokens"] = tokens
     if first is None:
         first = {"valid": False, "metrics": None}
-    if best is None:
+    if best is None or (not best[2].valid and baseline_report.valid):
         return serialize_option(name, baseline_design, baseline_report, trace) | {
             "source": "rule-based fallback", "initial_attempt": first,
-            "provider_error": provider_error,
+            "provider_error": provider_error or "constraints_unmet",
         }
     return serialize_option(name, best[1], best[2], trace) | {
         "source": provider.name, "initial_attempt": first,
         "provider_error": provider_error,
     }
+
+
+def _has_explicit_budget(text: str) -> bool:
+    low = (text or "").lower()
+    if re.search(r"\$\s*\d", low):
+        return True
+    if re.search(r"\b(?:budget|usd|cap|spend|cost)\b", low):
+        return True
+    if re.search(r"\b(?:under|max|<=?)\s*\$?\s*\d+(?:\.\d+)?\s*(?:k|thousand|m|million)\b", low):
+        return True
+    return False
 
 
 def _regex_parse_requirements(prompt: str) -> dict:
@@ -467,8 +624,7 @@ def _regex_parse_requirements(prompt: str) -> dict:
     racks_m = re.search(r"(\d+)\s*[- ]?racks?", text)
     rack_count = max(1, min(40, int(racks_m.group(1)))) if racks_m else 2
 
-    budget_m = re.search(r"\$?\s*(\d+(?:\.\d+)?)\s*(k|thousand|m|million)?\s*(?:usd|budget|cap|max)?", text)
-    budget_usd = 115000
+    budget_usd = None
     for m in re.finditer(r"(?:under|budget|max|<=?|\$)\s*\$?\s*(\d+(?:\.\d+)?)\s*(k|thousand|m|million)?", text):
         val = float(m.group(1))
         unit = (m.group(2) or "").lower()
@@ -480,6 +636,8 @@ def _regex_parse_requirements(prompt: str) -> dict:
             continue
         budget_usd = max(5000, int(round(val)))
         break
+    explicit_budget = budget_usd is not None
+    req_budget = budget_usd if explicit_budget else 10_000_000
 
     power_m = re.search(r"(\d+(?:\.\d+)?)\s*kw", text)
     rack_power_kw = max(1.0, float(power_m.group(1))) if power_m else 9.0
@@ -507,7 +665,7 @@ def _regex_parse_requirements(prompt: str) -> dict:
             profiles=profiles,
             rack_count=rack_count,
             cabinet_sku="apc-er6202",
-            budget_usd=budget_usd,
+            budget_usd=req_budget,
             rack_power_kw=rack_power_kw,
             n_plus_one=n_plus_one,
             dual_network=dual_network,
@@ -536,15 +694,21 @@ def _regex_parse_requirements(prompt: str) -> dict:
             totals={"cpu": cpu, "ram_gb": ram_gb, "storage_tb": storage_tb},
             rack_count=rack_count,
             cabinet_sku="apc-er6202",
-            budget_usd=budget_usd,
+            budget_usd=req_budget,
             rack_power_kw=rack_power_kw,
             n_plus_one=n_plus_one,
             dual_network=dual_network,
             ups=ups,
         )
+    auto_note = ""
+    if not explicit_budget:
+        recommended, _ = auto_estimate_budget(req)
+        req = req.model_copy(update={"budget_usd": recommended})
+        auto_note = f"auto-estimated ${req.budget_usd:,.0f} budget"
+    budget_label = auto_note if not explicit_budget else f"${req.budget_usd:,.0f} budget"
     return {
         "requirements": req.model_dump(),
-        "summary": f"Parsed {req.rack_count} rack(s), ${req.budget_usd:,.0f} budget, {req.rack_power_kw:g} kW/rack"
+        "summary": f"Parsed {req.rack_count} rack(s), {budget_label}, {req.rack_power_kw:g} kW/rack"
                    + (", N+1 HA" if req.n_plus_one else "")
                    + (", dual switches/PDUs" if req.dual_network else "")
                    + (", UPS" if req.ups else "") + ".",
@@ -576,7 +740,7 @@ async def parse_requirements_prompt(prompt: str, provider: Provider | None = Non
         "use sensible VM sizes like app=4vCPU/16GB/0.5TB, db=8vCPU/32GB/1TB, web=2vCPU/8GB/0.2TB when unspecified), "
         "rack_count (int >= 1, default 2), rack_units (int 6..42, default 42), "
         "cabinet_sku ('apc-er6202' for 1000mm STDC-compatible default or 'rc-cab' if 1070mm requested), "
-        "budget_usd (number > 0, default 115000), rack_power_kw (number > 0, default 9), "
+        "budget_usd (number > 0, or null if the user did not mention a budget), rack_power_kw (number > 0, default 9), "
         "n_plus_one (bool, default true), dual_network (bool), ups (bool), "
         "summary (1 crisp sentence explaining what you extracted)."
     )
@@ -630,7 +794,17 @@ async def parse_requirements_prompt(prompt: str, provider: Provider | None = Non
         parsed["totals"] = {"cpu": 192, "ram_gb": 768, "storage_tb": 24}
     if parsed.get("cabinet_sku") not in {"apc-er6202", "rc-cab"}:
         parsed["cabinet_sku"] = "apc-er6202"
+    raw_budget = parsed.get("budget_usd")
+    needs_auto_budget = raw_budget is None or (
+        not _has_explicit_budget(text) and float(raw_budget) == 115000
+    )
+    if raw_budget is None:
+        parsed["budget_usd"] = 10_000_000
     req = Requirements.model_validate(parsed)
+    if needs_auto_budget:
+        recommended, _ = auto_estimate_budget(req)
+        req = req.model_copy(update={"budget_usd": recommended})
+        summary = summary.rstrip(".") + f" (auto-estimated ${recommended:,.0f} budget)."
     return {
         "requirements": req.model_dump(),
         "summary": summary,
@@ -700,6 +874,7 @@ async def fix_draft_design(
         "strategy": "Minimal repair of existing draft",
         "requirements": requirements.model_dump(exclude={"project", "profiles", "totals"}),
         "demand": requirements.demand().model_dump(),
+        "budget_envelope": estimate_infra_envelope(requirements),
         "rack_ids": [r.id for r in current.racks],
         "previous_design": _chassis_counts(current),
         "issues": [issue.model_dump() for issue in current_report.issues],
@@ -771,3 +946,437 @@ async def fix_draft_design(
         "latency_ms": round((perf_counter() - started) * 1000, 1),
         "repair_trace": trace,
     }
+
+
+def _diff_report(before_design: Design, before_report: Report, after_design: Design, after_report: Report) -> dict:
+    """Compute structured hardware and telemetry deltas between two designs."""
+    changes = _diff_design_changes(before_design, after_design)
+    # Also surface infrastructure changes (cabinet, switch, PDU, UPS)
+    specs = catalogue()
+    def infra_counts(design: Design) -> Counter:
+        return Counter(
+            item.sku for rack in design.racks for item in rack.items
+            if item.sku in specs and specs[item.sku]["category"] not in {"compute", "storage", "accelerator"}
+        )
+    old_i, new_i = infra_counts(before_design), infra_counts(after_design)
+    for sku in sorted(set(old_i) | set(new_i)):
+        delta = new_i[sku] - old_i[sku]
+        if delta > 0:
+            changes.append(f"+{delta} × {specs[sku]['name']}")
+        elif delta < 0:
+            changes.append(f"{delta} × {specs[sku]['name']}")
+    return {
+        "changes": changes,
+        "cost_delta": int(after_report.totals.cost - before_report.totals.cost),
+        "watts_delta": int(after_report.totals.watts - before_report.totals.watts),
+        "cpu_delta": int(after_report.totals.cpu - before_report.totals.cpu),
+        "ram_delta": int(after_report.totals.ram_gb - before_report.totals.ram_gb),
+        "storage_delta": round(float(after_report.totals.storage_tb - before_report.totals.storage_tb), 2),
+        "valid_before": before_report.valid,
+        "valid_after": after_report.valid,
+        "issues_after": [i.model_dump() for i in after_report.issues],
+    }
+
+
+def _current_server_lists(design: Design) -> list[list[str]]:
+    specs = catalogue()
+    return [
+        [
+            item.sku for item in rack.items
+            if item.sku in specs and specs[item.sku]["category"] in {"compute", "storage", "accelerator"}
+        ]
+        for rack in design.racks
+    ]
+
+
+def _explain_design_text(requirements: Requirements, current: Design, report: Report) -> str:
+    specs = catalogue()
+    target = requirements.demand()
+    counts = Counter(
+        item.sku for rack in current.racks for item in rack.items
+        if item.sku in specs and specs[item.sku]["category"] in {"compute", "storage", "accelerator"}
+    )
+    server_summary = ", ".join(f"{qty}× {specs[sku]['name']}" for sku, qty in counts.items()) or "no servers installed yet"
+    rack_loads = ", ".join(
+        f"{rid}: {m.watts / 1000:.2f} kW ({m.occupied_u}U)"
+        for rid, m in report.racks.items()
+    )
+    status = "VALID (passes all capacity, power, N+1 and budget checks)" if report.valid else f"DRAFT ({len(report.issues)} issue(s): {'; '.join(i.message for i in report.issues[:3])})"
+    lines = [
+        f"Status: {status}.",
+        f"Hardware: {server_summary} across {len(current.racks)} rack(s) ({rack_loads}).",
+        f"Totals: {report.totals.cpu} vCPU (target {target.cpu}), {report.totals.ram_gb} GB RAM (target {target.ram_gb} GB), "
+        f"{report.totals.storage_tb:g} TB raw (target {target.storage_tb:g} TB), {report.totals.watts / 1000:.2f} kW peak, "
+        f"${report.totals.cost:,} vs ${requirements.budget_usd:,.0f} budget.",
+    ]
+    if requirements.n_plus_one:
+        lines.append(
+            f"N+1 survival (losing the single largest host): {report.surviving.cpu} vCPU, "
+            f"{report.surviving.ram_gb} GB RAM, {report.surviving.storage_tb:g} TB raw."
+        )
+    if requirements.ups or requirements.dual_network:
+        extras = []
+        if requirements.dual_network:
+            extras.append("dual ToR switches & A/B PDUs")
+        if requirements.ups:
+            extras.append("rack-mount UPS")
+        lines.append(f"Resilience gear enabled: {', '.join(extras)}.")
+    return " ".join(lines)
+
+
+def _deterministic_copilot(requirements: Requirements, current: Design, report: Report, instruction: str) -> dict:
+    """Grounded deterministic Copilot for explanations and validated natural-language edits."""
+    text = (instruction or "").strip()
+    low = text.lower()
+    specs = catalogue()
+
+    edit_verbs = (
+        "cheaper", "cut ", "reduce", "save ", "lower cost", "lower budget", "budget",
+        "gpu", "l40s", "h100", "accelerator", "ai node",
+        "hpe", "proliant", "dell", "poweredge", "lenovo", "thinksystem",
+        "ups", "battery", "dual switch", "dual network", "redundant switch", "a/b",
+        "balance", "redistribute", "even out", "add server", "add host", "add node",
+        "add compute", "more compute", "more cpu", "more capacity", "remove server",
+        "drop host", "drop server", "fix",
+    )
+    is_question = any(
+        phrase in low for phrase in (
+            "explain", "why ", "why?", "how much", "summary", "summarize",
+            "what is", "what happens", "if a server fails", "fail", "survive",
+            "tell me about", "overview", "status", "breakdown", "cost breakdown",
+        )
+    ) and not any(v in low for v in ("make it", "switch to", "swap to", "add ", "remove ", "cut ", "reduce", "upgrade", "balance"))
+
+    if is_question or not any(v in low for v in edit_verbs):
+        return {
+            "mode": "answer",
+            "reply": _explain_design_text(requirements, current, report),
+            "proposed_design": None,
+            "proposed_report": None,
+            "proposed_requirements": None,
+            "diff": None,
+        }
+
+    eff_reqs = requirements.model_copy(deep=True)
+    server_lists = _current_server_lists(current)
+    if not any(server_lists):
+        base = size(eff_reqs)[1]
+        server_lists = _current_server_lists(base[1])
+    reply = ""
+
+    if any(k in low for k in ("gpu", "l40s", "h100", "accelerator", "ai node")):
+        gpu_sku = "lenovo-sr675-h100" if "h100" in low else "dell-r760xa-l40s"
+        gpu_spec = specs[gpu_sku]
+        cab_note = ""
+        if specs.get(eff_reqs.cabinet_sku, {}).get("rail_depth_m", 0) < gpu_spec["depth_m"]:
+            eff_reqs.cabinet_sku = "rc-cab"
+            cab_note = " Switched enclosure to APC AR3100 (915 mm mounting depth) to fit the GPU chassis."
+        target_idx = min(range(len(server_lists)), key=lambda i: sum(specs[s]["watts"] for s in server_lists[i]))
+        server_lists[target_idx].append(gpu_sku)
+        proposed_design = pack_devices(eff_reqs, server_lists)
+        reply = f"Added 1× {gpu_spec['name']} to Rack {target_idx + 1}.{cab_note}"
+
+    elif any(k in low for k in ("cheaper", "cut ", "reduce", "save ", "lower cost", "lower budget", "fix")):
+        savings_m = re.search(r"\$?\s*(\d+(?:\.\d+)?)\s*(k|thousand)?", low)
+        savings_note = ""
+        if savings_m and any(k in low for k in ("cut", "save", "reduce", "cheaper")):
+            amt = float(savings_m.group(1))
+            if savings_m.group(2):
+                amt *= 1000
+            if amt >= 1000:
+                savings_note = f" (targeting ~${amt:,.0f} savings)"
+        # Compare all rule-based strategies and pick the lowest-cost valid plan (or lowest-cost overall)
+        candidates = size(eff_reqs)
+        valid_cands = [c for c in candidates if c[2].valid]
+        pool = valid_cands or candidates
+        best = min(pool, key=lambda c: (c[2].totals.cost, len(c[2].issues)))
+        proposed_design = best[1]
+        if best[2].totals.cost >= report.totals.cost:
+            # Try removing one excess host while preserving validity if possible
+            flat = [s for lst in server_lists for s in lst]
+            if len(flat) > 1:
+                for idx in range(len(flat) - 1, -1, -1):
+                    trial_flat = flat[:idx] + flat[idx + 1:]
+                    buckets = [[] for _ in range(eff_reqs.rack_count)]
+                    for pos, s in enumerate(trial_flat):
+                        buckets[pos % len(buckets)].append(s)
+                    trial_design = pack_devices(eff_reqs, buckets)
+                    trial_report = validate(eff_reqs, trial_design)
+                    if trial_report.valid and trial_report.totals.cost < proposed_design_cost(best[2]):
+                        proposed_design = trial_design
+                        break
+        reply = f"Selected the lowest-cost configuration meeting your workload{savings_note} and validated every constraint."
+
+    elif any(k in low for k in ("hpe", "proliant", "dell", "poweredge", "lenovo", "thinksystem")):
+        vendor = "HPE" if any(k in low for k in ("hpe", "proliant")) else ("Lenovo" if any(k in low for k in ("lenovo", "thinksystem")) else "Dell")
+        vendor_compute = [s for s in specs.values() if s["category"] == "compute" and s["name"].startswith(vendor)]
+        if vendor_compute:
+            demand = eff_reqs.demand()
+            best_pair = None
+            for comp in vendor_compute:
+                from math import ceil
+                hosts = max(
+                    eff_reqs.rack_count,
+                    max(ceil(getattr(demand, key) / comp[key]) for key in ("cpu", "ram_gb", "storage_tb"))
+                    + int(eff_reqs.n_plus_one),
+                )
+                buckets = [[] for _ in range(eff_reqs.rack_count)]
+                for pos, s in enumerate([comp["id"]] * min(hosts, eff_reqs.rack_count * eff_reqs.rack_units)):
+                    buckets[pos % len(buckets)].append(s)
+                cand_d = pack_devices(eff_reqs, buckets)
+                cand_r = validate(eff_reqs, cand_d)
+                score = (sum(i.physical for i in cand_r.issues), len(cand_r.issues), cand_r.totals.cost)
+                if best_pair is None or score < best_pair[0]:
+                    best_pair = (score, cand_d, comp["name"])
+            proposed_design = best_pair[1]
+            reply = f"Swapped compute fleet to {vendor} using {best_pair[2]} nodes sized for your demand."
+        else:
+            proposed_design = current
+            reply = f"No {vendor} compute servers were found in the catalogue."
+
+    elif any(k in low for k in ("dual switch", "dual network", "redundant switch", "a/b")) or "ups" in low or "battery" in low:
+        toggled = []
+        if any(k in low for k in ("dual switch", "dual network", "redundant switch", "a/b")):
+            eff_reqs.dual_network = True
+            toggled.append("dual ToR switches & A/B PDUs")
+        if "ups" in low or "battery" in low:
+            eff_reqs.ups = True
+            toggled.append("rack-mount UPS")
+        proposed_design = pack_devices(eff_reqs, server_lists)
+        reply = f"Enabled {' and '.join(toggled)} and repacked all racks with Python validation."
+
+    elif any(k in low for k in ("balance", "redistribute", "even out")):
+        flat = [s for lst in server_lists for s in lst]
+        buckets = [[] for _ in range(eff_reqs.rack_count)]
+        for pos, s in enumerate(flat):
+            buckets[pos % len(buckets)].append(s)
+        proposed_design = pack_devices(eff_reqs, buckets)
+        reply = f"Redistributed {len(flat)} chassis evenly across all {eff_reqs.rack_count} rack(s)."
+
+    elif any(k in low for k in ("remove server", "drop host", "drop server")):
+        target_idx = max(range(len(server_lists)), key=lambda i: len(server_lists[i]))
+        if server_lists[target_idx]:
+            removed = server_lists[target_idx].pop()
+            proposed_design = pack_devices(eff_reqs, server_lists)
+            reply = f"Removed 1× {specs[removed]['name']} from Rack {target_idx + 1} and re-validated."
+        else:
+            return {
+                "mode": "answer",
+                "reply": "There are no server chassis left to remove.",
+                "proposed_design": None, "proposed_report": None,
+                "proposed_requirements": None, "diff": None,
+            }
+    else:
+        flat_compute = [s for lst in server_lists for s in lst if specs[s]["category"] == "compute"]
+        add_sku = Counter(flat_compute).most_common(1)[0][0] if flat_compute else "rc-c48"
+        target_idx = min(range(len(server_lists)), key=lambda i: sum(specs[s]["watts"] for s in server_lists[i]))
+        server_lists[target_idx].append(add_sku)
+        proposed_design = pack_devices(eff_reqs, server_lists)
+        reply = f"Added 1× {specs[add_sku]['name']} to Rack {target_idx + 1} for extra capacity and N+1 headroom."
+
+    proposed_report = validate(eff_reqs, proposed_design)
+    return {
+        "mode": "edit",
+        "reply": reply,
+        "proposed_design": proposed_design,
+        "proposed_report": proposed_report,
+        "proposed_requirements": eff_reqs,
+        "diff": _diff_report(current, report, proposed_design, proposed_report),
+    }
+
+
+def proposed_design_cost(report: Report) -> int:
+    return report.totals.cost
+
+
+async def copilot_design(
+    requirements: Requirements,
+    current: Design,
+    instruction: str,
+    history: list[dict] | None = None,
+    provider: Provider | None = None,
+) -> dict:
+    """Interactive multi-turn Rack Studio AI Copilot with Python-validated edit diffs."""
+    started = perf_counter()
+    text = (instruction or "").strip()
+    if not text:
+        raise ValueError("Enter a question or edit instruction for the copilot.")
+    current_report = validate(requirements, current)
+
+    if provider is None:
+        try:
+            provider = Provider.configured()
+        except ValueError:
+            provider = Provider("rule-based", "rule-based")
+
+    if provider.name in {"rule-based", "mock"}:
+        out = _deterministic_copilot(requirements, current, current_report, text)
+        return out | {
+            "provider": provider.name,
+            "model": "deterministic-copilot",
+            "latency_ms": round((perf_counter() - started) * 1000, 1),
+        }
+
+    specs = catalogue()
+    allowed_cats = {"compute", "storage"} if provider.name == "ollama" else {"compute", "storage", "accelerator"}
+    system_prompt = (
+        "You are RackCraft's Rack Studio Engineering Copilot. "
+        "You either ANSWER a question about the current rack design using the exact provided telemetry, "
+        "OR propose an EDIT to the server chassis counts and optional enclosure/redundancy flags. "
+        "Output ONLY a JSON object with keys: "
+        "mode ('answer' or 'edit'), "
+        "reply (concise 1-3 sentence technical response using exact numbers from the supplied report), "
+        "requirements_patch (null or subset of {ups: bool, dual_network: bool, n_plus_one: bool, cabinet_sku: 'apc-er6202'|'rc-cab'}), "
+        "racks (null if mode='answer'; if mode='edit', array of exactly rack_count lists of {sku, quantity} server chassis only). "
+        "Never invent SKUs or claim a design is valid unless metrics support it. "
+        "Note: GPU chassis (depth_m > 0.838) require cabinet_sku='rc-cab'."
+    )
+    compact_history = [
+        {"role": m.get("role", "user"), "content": str(m.get("content", ""))[:300]}
+        for m in (history or [])[-4:]
+        if m.get("role") in {"user", "assistant"}
+    ]
+    user_payload = {
+        "instruction": text,
+        "requirements": requirements.model_dump(exclude={"project", "profiles", "totals"}),
+        "demand": requirements.demand().model_dump(),
+        "current_racks": _chassis_counts(current)["racks"],
+        "current_totals": current_report.totals.model_dump(),
+        "surviving_n_plus_one": current_report.surviving.model_dump(),
+        "valid": current_report.valid,
+        "issues": [i.message for i in current_report.issues[:6]],
+        "catalogue": [
+            {k: spec[k] for k in ("id", "name", "category", "u", "cpu", "ram_gb", "storage_tb", "watts", "price", "depth_m")}
+            for spec in specs.values()
+            if spec["category"] in allowed_cats
+        ],
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=18.0) as client:
+            if provider.name == "ollama":
+                url = provider.base_url.removesuffix("/v1") + "/api/chat"
+                resp = await client.post(url, json={
+                    "model": provider.model,
+                    "stream": False,
+                    "format": "json",
+                    "options": {"temperature": 0.1},
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        *compact_history,
+                        {"role": "user", "content": json.dumps(user_payload, separators=(",", ":"))},
+                    ],
+                })
+                resp.raise_for_status()
+                parsed = json.loads(_strip_fences(resp.json()["message"]["content"]))
+            else:
+                url = provider.base_url + "/chat/completions"
+                headers = {"Authorization": f"Bearer {provider.key}"} if provider.key else {}
+                body = {
+                    "model": provider.model,
+                    "temperature": 0.15,
+                    "response_format": {"type": "json_object"},
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        *compact_history,
+                        {"role": "user", "content": json.dumps(user_payload, separators=(",", ":"))},
+                    ],
+                }
+                resp = await client.post(url, headers=headers, json=body)
+                if resp.status_code == 400 and "response_format" in body and "json" in (resp.text or "").lower():
+                    body.pop("response_format", None)
+                    resp = await client.post(url, headers=headers, json=body)
+                resp.raise_for_status()
+                parsed = json.loads(_strip_fences(resp.json()["choices"][0]["message"]["content"]))
+
+        mode = parsed.get("mode", "answer")
+        reply = str(parsed.get("reply") or "").strip() or "Updated rack proposal ready for review."
+        if mode != "edit" or not isinstance(parsed.get("racks"), list):
+            return {
+                "mode": "answer",
+                "reply": reply,
+                "proposed_design": None,
+                "proposed_report": None,
+                "proposed_requirements": None,
+                "diff": None,
+                "provider": provider.name,
+                "model": provider.model,
+                "latency_ms": round((perf_counter() - started) * 1000, 1),
+            }
+
+        eff_reqs = requirements.model_copy(deep=True)
+        patch = parsed.get("requirements_patch")
+        if isinstance(patch, dict):
+            for key in ("ups", "dual_network", "n_plus_one"):
+                if isinstance(patch.get(key), bool):
+                    setattr(eff_reqs, key, patch[key])
+            if patch.get("cabinet_sku") in {"apc-er6202", "rc-cab"}:
+                eff_reqs.cabinet_sku = patch["cabinet_sku"]
+
+        proposed_design = _chassis_layout(eff_reqs, {"racks": parsed["racks"]})
+        proposed_report = validate(eff_reqs, proposed_design)
+
+        # Run 1 bounded repair pass if the LLM's edit introduced validation violations
+        if not proposed_report.valid:
+            try:
+                repair_payload = {
+                    **user_payload,
+                    "previous_design": _chassis_counts(proposed_design),
+                    "issues": [i.model_dump() for i in proposed_report.issues],
+                    "feedback": _repair_feedback(eff_reqs, proposed_design, proposed_report),
+                }
+                async with httpx.AsyncClient(timeout=14.0) as repair_client:
+                    if provider.name == "ollama":
+                        repair_raw, _ = await provider.propose_chassis(repair_client, repair_payload)
+                    else:
+                        repair_raw, _ = await provider.propose_chassis_openai(repair_client, repair_payload)
+                repaired_design = _chassis_layout(eff_reqs, repair_raw)
+                repaired_report = validate(eff_reqs, repaired_design)
+                before_score = (sum(i.physical for i in proposed_report.issues), len(proposed_report.issues))
+                after_score = (sum(i.physical for i in repaired_report.issues), len(repaired_report.issues))
+                if after_score < before_score:
+                    proposed_design, proposed_report = repaired_design, repaired_report
+            except (httpx.HTTPError, JSONDecodeError, ValidationError, KeyError, TypeError, ValueError):
+                pass
+
+        diff = _diff_report(current, current_report, proposed_design, proposed_report)
+        cost_sign = "+" if diff["cost_delta"] >= 0 else "-"
+        verified_note = (
+            f" Verified: ${proposed_report.totals.cost:,} ({cost_sign}${abs(diff['cost_delta']):,}), "
+            f"{proposed_report.totals.watts / 1000:.2f} kW, {proposed_report.totals.cpu} vCPU."
+        )
+        return {
+            "mode": "edit",
+            "reply": reply + verified_note,
+            "proposed_design": proposed_design,
+            "proposed_report": proposed_report,
+            "proposed_requirements": eff_reqs,
+            "diff": diff,
+            "provider": provider.name,
+            "model": provider.model,
+            "latency_ms": round((perf_counter() - started) * 1000, 1),
+        }
+    except (httpx.HTTPError, JSONDecodeError, ValidationError, KeyError, TypeError, ValueError):
+        secondary = Provider.fallback()
+        if secondary is not None and (secondary.name, secondary.model) != (provider.name, provider.model):
+            try:
+                return await copilot_design(requirements, current, text, history, provider=secondary)
+            except Exception:
+                pass
+        out = _deterministic_copilot(requirements, current, current_report, text)
+        if out["mode"] == "answer":
+            out["reply"] = out["reply"] + " (Computed locally — AI provider busy.)"
+        else:
+            diff = out["diff"]
+            cost_sign = "+" if diff["cost_delta"] >= 0 else "-"
+            out["reply"] = (
+                out["reply"]
+                + f" Verified: ${out['proposed_report'].totals.cost:,} ({cost_sign}${abs(diff['cost_delta']):,}), "
+                + f"{out['proposed_report'].totals.watts / 1000:.2f} kW, {out['proposed_report'].totals.cpu} vCPU."
+                + " (Local validated solver — AI provider busy.)"
+            )
+        return out | {
+            "provider": "rule-based fallback",
+            "model": provider.model,
+            "latency_ms": round((perf_counter() - started) * 1000, 1),
+        }

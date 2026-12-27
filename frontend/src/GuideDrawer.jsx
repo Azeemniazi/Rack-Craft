@@ -5,7 +5,7 @@ import {
   LayersIcon,
   MapPinIcon,
   ShieldIcon,
-  SparklesIcon,
+  SlidersIcon,
   XIcon,
 } from './Icons';
 
@@ -72,7 +72,7 @@ export default function GuideDrawer({ open, onClose }) {
           </section>
 
           <section className="guide-section">
-            <h3><SparklesIcon size={15} /> 4. AI vs. Deterministic Python</h3>
+            <h3><SlidersIcon size={15} /> 4. AI vs. Deterministic Python</h3>
             <div className="guide-cards">
               <div className="guide-mini-card">
                 <strong>AI (Groq LLM)</strong>

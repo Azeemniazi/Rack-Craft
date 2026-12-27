@@ -11,7 +11,6 @@ import {
   ServerIcon,
   ShieldIcon,
   SlidersIcon,
-  SparklesIcon,
   StorageIcon,
   TrashIcon,
 } from './Icons';
@@ -94,6 +93,28 @@ export default function Requirements({
   const [parsing, setParsing] = useState(false);
   const [parseMessage, setParseMessage] = useState('');
   const [parseError, setParseError] = useState('');
+  const [estimating, setEstimating] = useState(false);
+  const [estimateMsg, setEstimateMsg] = useState('');
+  const [estimateErr, setEstimateErr] = useState('');
+
+  async function autoFitBudget() {
+    setEstimating(true);
+    setEstimateErr('');
+    setEstimateMsg('');
+    try {
+      const est = await read('/requirements/estimate', value);
+      if (est.recommended_budget_usd) {
+        onChange({ ...value, budget_usd: est.recommended_budget_usd });
+        setEstimateMsg(`Set budget to $${Number(est.recommended_budget_usd).toLocaleString()} (min feasible $${Number(est.min_feasible_cost).toLocaleString()}).`);
+      } else {
+        setEstimateErr(est.message || 'Could not compute a feasible budget for these constraints.');
+      }
+    } catch (err) {
+      setEstimateErr(err.message);
+    } finally {
+      setEstimating(false);
+    }
+  }
 
   async function parseBriefPrompt(textOverride) {
     const promptText = (textOverride ?? brief).trim();
@@ -132,70 +153,21 @@ export default function Requirements({
   const activeEnclosure = enclosures.find(e => e.id === value.cabinet_sku);
   const fitsEmptyFloor = activeEnclosure ? activeEnclosure.depth_m <= 1.05 : true;
 
+  const infraFloor = useMemo(() => {
+    const items = Object.values(catalog);
+    if (!items.length) return 0;
+    const enc = catalog[value.cabinet_sku];
+    const pdu = catalog['rc-p12'];
+    const switches = items.filter(i => i.category === 'network');
+    const minSwitch = switches.length ? switches.reduce((a, b) => (a.price <= b.price ? a : b)) : null;
+    const ups = value.ups ? catalog['rc-u6'] : null;
+    const mult = value.dual_network ? 2 : 1;
+    const perRack = (enc?.price || 0) + (pdu?.price || 0) * mult + (minSwitch?.price || 0) * mult + (ups?.price || 0);
+    return perRack * Math.max(1, Number(value.rack_count) || 1);
+  }, [catalog, value.cabinet_sku, value.dual_network, value.ups, value.rack_count]);
+
   return (
     <section className="requirements fade-in">
-      <div className="page-heading">
-        <span className="eyebrow">Step 1 of 5 · Workload &amp; limits</span>
-        <h1>Size your infrastructure</h1>
-        <p>
-          Describe your virtualization or compute workload, set rack power and budget limits,
-          and let RackCraft generate validated hardware alternatives.
-        </p>
-      </div>
-
-      <div className="panel ai-brief-bar">
-        <div className="ai-brief-head">
-          <div>
-            <strong><SparklesIcon size={15} /> Describe your workload in plain English</strong>
-            <small>Let AI extract VM groups, rack count, power cap, budget, and resilience rules automatically.</small>
-          </div>
-          <div className="ai-brief-chips">
-            {[
-              ['Branch 2-rack HA', '2-rack virtualization cluster for 60 app VMs and 12 database VMs, under $120k, N+1 and dual switches'],
-              ['High-RAM DB', '2-rack in-memory database cluster with 256 vCPU, 2 TB RAM, 40 TB storage, max 9 kW per rack, $180k budget, dual switches'],
-              ['Storage 3-rack', '3-rack storage cluster with 160 vCPU, 768 GB RAM, 240 TB raw storage, under $195k, N+1 and UPS'],
-            ].map(([label, sample]) => (
-              <button
-                key={label}
-                type="button"
-                className="brief-chip"
-                disabled={busy || parsing}
-                onClick={() => { setBrief(sample); parseBriefPrompt(sample); }}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
-        <div className="ai-brief-input-row">
-          <input
-            type="text"
-            aria-label="Natural language workload brief"
-            placeholder="e.g., 2-rack virtualization cluster for 120 app VMs + 16 DB VMs, under $130k, N+1 and dual switches"
-            value={brief}
-            disabled={busy || parsing}
-            onChange={e => setBrief(e.target.value)}
-            onKeyDown={e => {
-              if (e.key === 'Enter') { e.preventDefault(); parseBriefPrompt(); }
-            }}
-          />
-          <button
-            type="button"
-            className="primary"
-            disabled={busy || parsing || brief.trim().length < 5}
-            onClick={() => parseBriefPrompt()}
-          >
-            <SparklesIcon size={15} /> {parsing ? 'Parsing…' : 'Auto-fill with AI'}
-          </button>
-        </div>
-        {parseMessage && (
-          <div className="brief-feedback ok"><CheckCircleIcon size={14} /> {parseMessage}</div>
-        )}
-        {parseError && (
-          <div className="brief-feedback warn">{parseError}</div>
-        )}
-      </div>
-
       <form
         className="requirement-grid"
         onSubmit={event => {
@@ -204,6 +176,19 @@ export default function Requirements({
         }}
       >
         <div className="panel input-panel">
+          <div className="premium-brief">
+            <label className="field">
+              <span>Request brief</span>
+              <textarea rows={4} aria-label="Natural language workload brief"
+                placeholder="Describe the workload, rack count, power limit, and budget."
+                value={brief} disabled={busy || parsing} onChange={event => setBrief(event.target.value)} />
+            </label>
+            <button type="button" className="ghost-btn"
+              disabled={busy || parsing || brief.trim().length < 5}
+              onClick={() => parseBriefPrompt()}>{parsing ? 'Reading brief…' : 'Fill requirements from brief'}</button>
+            {parseMessage && <div className="brief-feedback ok" role="status">{parseMessage}</div>}
+            {parseError && <div className="brief-feedback warn" role="alert">{parseError}</div>}
+          </div>
           <div className="req-top-row">
             <label className="field">
               <span>Project name</span>
@@ -250,8 +235,7 @@ export default function Requirements({
 
           <div className="section-head">
             <div>
-              <h2><SlidersIcon size={16} /> Workload demand</h2>
-              <p className="section-sub">Both input modes normalize into the exact same sizing &amp; validation engine.</p>
+              <h2>Workload</h2>
             </div>
             <div className="segment" aria-label="Input mode">
               {[['totals', 'Direct totals'], ['profiles', 'VM profiles']].map(([mode, label]) => (
@@ -372,8 +356,7 @@ export default function Requirements({
 
           <div className="section-head">
             <div>
-              <h2><ShieldIcon size={16} /> Physical, power &amp; budget limits</h2>
-              <p className="section-sub">Build anywhere from 1 rack to as many as the STDC floor can accommodate.</p>
+              <h2>Design limits</h2>
             </div>
           </div>
 
@@ -384,6 +367,8 @@ export default function Requirements({
             <NumberField label="Total budget" min={1} suffix="USD" value={value.budget_usd} change={entry => set('budget_usd', entry)} />
           </div>
 
+          <details className="premium-disclosure premium-advanced">
+            <summary>Advanced design settings</summary>
           {enclosures.length > 0 && (
             <label className="field cabinet-choice">
               <span>Rack enclosure footprint</span>
@@ -422,19 +407,47 @@ export default function Requirements({
               </label>
             ))}
           </div>
+          {engines?.model_available && (
+            <label className="field premium-engine">
+              <span>Sizing engine</span>
+              <select value={engine} disabled={busy} onChange={event => setEngine(event.target.value)}>
+                <option value="configured">AI assisted · {engines.model}</option>
+                <option value="rule-based">Rule-based sizing</option>
+              </select>
+            </label>
+          )}
+          </details>
+          <div className="premium-intake-actions">
+          <button className="primary generate" disabled={busy}>
+            {busy ? (
+              <span className="btn-loading">
+                <span className="spinner" /> {engine === 'configured'
+                  ? `Generating & validating with AI… (${genSeconds}s)`
+                  : `Sizing designs… (${genSeconds}s)`}
+              </span>
+            ) : (
+              <>Compare designs <ArrowRightIcon size={18} /></>
+            )}
+          </button>
+          {busy && (onCancelGenerate || (engine === 'configured' && onGenerateRuleBased)) && (
+            <div className="actions" style={{ marginTop: '8px', justifyContent: 'space-between', gap: '8px' }}>
+              {onCancelGenerate && (
+                <button type="button" className="secondary" style={{ flex: 1 }} onClick={onCancelGenerate}>
+                  Cancel
+                </button>
+              )}
+              {engine === 'configured' && onGenerateRuleBased && (
+                <button type="button" className="secondary" style={{ flex: 1 }} onClick={onGenerateRuleBased}>
+                  Use Instant Rule-Based
+                </button>
+              )}
+            </div>
+          )}
+          </div>
         </div>
 
         <aside className="panel summary sticky-panel">
-          <div className="summary-top">
-            <div>
-              <span className="eyebrow">Live summary</span>
-              <h2>Workload totals</h2>
-            </div>
-            <span className="pill mint">{value.rack_count || 1} rack{value.rack_count === 1 ? '' : 's'}</span>
-          </div>
-
-          <StylizedRackStack rackCount={value.rack_count} />
-
+          <h2>Request summary</h2>
           <div className="summary-kpis">
             <div className="summary-kpi">
               <span className="kpi-icon"><CpuIcon size={20} /></span>
@@ -459,67 +472,31 @@ export default function Requirements({
             </div>
           </div>
 
+          <img className="premium-pair" src="/studio/rack-pair.png" alt="Two server cabinets, shown as an illustrative equipment preview" />
           <div className="summary-limits">
             <div><span><BoltIcon size={14} /> Max power / rack</span><strong>{value.rack_power_kw} kW</strong></div>
             <div><span><DollarIcon size={14} /> Budget target</span><strong>${Number(value.budget_usd || 0).toLocaleString()}</strong></div>
+            {infraFloor > 0 && (
+              <div><span><ShieldIcon size={14} /> Infra floor</span><strong>${infraFloor.toLocaleString()}</strong></div>
+            )}
             <div><span><ServerIcon size={14} /> Target floor</span><strong>STDC First Floor</strong></div>
           </div>
-
-          <div className="engine-selector">
-            <label className="field">
-              <span><SparklesIcon size={14} /> Sizing engine</span>
-              <select
-                value={engines?.model_available ? engine : 'rule-based'}
-                disabled={busy || !engines?.model_available}
-                onChange={event => setEngine(event.target.value)}
-              >
-                {engines?.model_available && (
-                  <option value="configured">
-                    AI Assisted · {engines.provider} ({engines.model})
-                  </option>
-                )}
-                <option value="rule-based">Deterministic Rule-Based Sizing</option>
-              </select>
-            </label>
-            {engines?.model_available ? (
-              <p className="engine-hint">
-                <CheckCircleIcon size={13} />
-                {engine === 'configured'
-                  ? 'Generates 3 validated options via AI + Python repair loop.'
-                  : 'Fast deterministic baseline with guaranteed rule checks.'}
-              </p>
-            ) : (
-              <p className="engine-hint muted">
-                Set <code>LLM_API_KEY</code> in <code>backend/.env</code> to enable AI generation.
-              </p>
+          <div className="budget-autofit-row">
+            <button
+              type="button"
+              className="ghost-btn auto-fit-btn"
+              disabled={busy || estimating}
+              onClick={autoFitBudget}
+            >
+              {estimating ? 'Calculating floor…' : 'Auto-fit budget'}
+            </button>
+            {infraFloor > 0 && Number(value.budget_usd || 0) <= infraFloor && (
+              <small className="budget-delta-over">Budget is at or below cabinet/net/power floor.</small>
             )}
+            {estimateMsg && <small className="budget-delta-ok" role="status">{estimateMsg}</small>}
+            {estimateErr && <small className="budget-delta-over" role="alert">{estimateErr}</small>}
           </div>
 
-          <button className="primary generate" disabled={busy}>
-            {busy ? (
-              <span className="btn-loading">
-                <span className="spinner" /> {engine === 'configured'
-                  ? `Generating & validating with AI… (${genSeconds}s)`
-                  : `Sizing designs… (${genSeconds}s)`}
-              </span>
-            ) : (
-              <>Generate designs <ArrowRightIcon size={18} /></>
-            )}
-          </button>
-          {busy && (onCancelGenerate || (engine === 'configured' && onGenerateRuleBased)) && (
-            <div className="actions" style={{ marginTop: '8px', justifyContent: 'space-between', gap: '8px' }}>
-              {onCancelGenerate && (
-                <button type="button" className="secondary" style={{ flex: 1 }} onClick={onCancelGenerate}>
-                  Cancel
-                </button>
-              )}
-              {engine === 'configured' && onGenerateRuleBased && (
-                <button type="button" className="secondary" style={{ flex: 1 }} onClick={onGenerateRuleBased}>
-                  Use Instant Rule-Based
-                </button>
-              )}
-            </div>
-          )}
         </aside>
       </form>
     </section>

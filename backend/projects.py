@@ -88,6 +88,20 @@ def database():
                 "CREATE TABLE IF NOT EXISTS colocation_reservations (id TEXT PRIMARY KEY, title TEXT NOT NULL, "
                 "mode TEXT NOT NULL, updated_at TEXT NOT NULL, content TEXT NOT NULL)"
             )
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS floor_allocations (position_id TEXT PRIMARY KEY, "
+                "owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL, owner_title TEXT NOT NULL, "
+                "rack_id TEXT NOT NULL, allocated_at TEXT NOT NULL)"
+            )
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS site_evidence (position_id TEXT PRIMARY KEY, "
+                "power_kw REAL, cooling_kw REAL, network_ports INTEGER, mounting_depth_m REAL, "
+                "available_ru INTEGER, source TEXT NOT NULL, updated_at TEXT NOT NULL)"
+            )
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS llm_cache (cache_key TEXT PRIMARY KEY, "
+                "provider TEXT NOT NULL, model TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL)"
+            )
             yield connection
     finally:
         connection.close()
@@ -128,8 +142,163 @@ def all_projects() -> list[dict]:
         return items
 
 
+def _sync_allocations(
+    connection: sqlite3.Connection,
+    owner_kind: str,
+    owner_id: str,
+    owner_title: str,
+    confirmed: dict[str, str],
+) -> None:
+    """Atomically reserve confirmed STDC positions for this owner, preventing double-booking."""
+    connection.execute(
+        "DELETE FROM floor_allocations WHERE owner_kind = ? AND owner_id = ?",
+        (owner_kind, owner_id),
+    )
+    if not confirmed:
+        return
+    now = datetime.now(timezone.utc).isoformat()
+    for rack_id, position_id in confirmed.items():
+        existing = connection.execute(
+            "SELECT owner_kind, owner_id, owner_title FROM floor_allocations WHERE position_id = ?",
+            (position_id,),
+        ).fetchone()
+        if existing and not (existing["owner_kind"] == owner_kind and existing["owner_id"] == owner_id):
+            raise ProjectConflict(
+                f"STDC position {position_id} is already reserved by '{existing['owner_title']}'."
+            )
+    for rack_id, position_id in confirmed.items():
+        connection.execute(
+            "INSERT INTO floor_allocations (position_id, owner_kind, owner_id, owner_title, rack_id, allocated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (position_id, owner_kind, owner_id, owner_title, rack_id, now),
+        )
+
+
+def all_allocations(exclude_owner_id: str | None = None) -> dict[str, dict]:
+    with database() as connection:
+        if exclude_owner_id:
+            rows = connection.execute(
+                "SELECT * FROM floor_allocations WHERE owner_id != ?",
+                (exclude_owner_id,),
+            ).fetchall()
+        else:
+            rows = connection.execute("SELECT * FROM floor_allocations").fetchall()
+        return {
+            row["position_id"]: {
+                "owner_kind": row["owner_kind"],
+                "owner_id": row["owner_id"],
+                "owner_title": row["owner_title"],
+                "rack_id": row["rack_id"],
+                "allocated_at": row["allocated_at"],
+            }
+            for row in rows
+        }
+
+
+def all_site_evidence() -> dict[str, dict]:
+    with database() as connection:
+        rows = connection.execute("SELECT * FROM site_evidence ORDER BY position_id").fetchall()
+        return {
+            row["position_id"]: {
+                "power_kw": row["power_kw"],
+                "cooling_kw": row["cooling_kw"],
+                "network_ports": row["network_ports"],
+                "mounting_depth_m": row["mounting_depth_m"],
+                "available_ru": row["available_ru"],
+                "source": row["source"],
+                "updated_at": row["updated_at"],
+            }
+            for row in rows
+        }
+
+
+def upsert_site_evidence(position_id: str, record: dict) -> dict:
+    now = datetime.now(timezone.utc).isoformat()
+    with database() as connection:
+        connection.execute(
+            "INSERT INTO site_evidence (position_id, power_kw, cooling_kw, network_ports, mounting_depth_m, available_ru, source, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(position_id) DO UPDATE SET "
+            "power_kw = excluded.power_kw, cooling_kw = excluded.cooling_kw, "
+            "network_ports = excluded.network_ports, mounting_depth_m = excluded.mounting_depth_m, "
+            "available_ru = excluded.available_ru, source = excluded.source, updated_at = excluded.updated_at",
+            (
+                position_id,
+                record.get("power_kw"),
+                record.get("cooling_kw"),
+                record.get("network_ports"),
+                record.get("mounting_depth_m"),
+                record.get("available_ru"),
+                record.get("source") or "STDC Site Survey",
+                now,
+            ),
+        )
+    return all_site_evidence()[position_id]
+
+
+def bulk_upsert_site_evidence(records: dict[str, dict], source: str) -> int:
+    now = datetime.now(timezone.utc).isoformat()
+    with database() as connection:
+        for position_id, record in records.items():
+            connection.execute(
+                "INSERT INTO site_evidence (position_id, power_kw, cooling_kw, network_ports, mounting_depth_m, available_ru, source, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(position_id) DO UPDATE SET "
+                "power_kw = excluded.power_kw, cooling_kw = excluded.cooling_kw, "
+                "network_ports = excluded.network_ports, mounting_depth_m = excluded.mounting_depth_m, "
+                "available_ru = excluded.available_ru, source = excluded.source, updated_at = excluded.updated_at",
+                (
+                    position_id,
+                    record.get("power_kw"),
+                    record.get("cooling_kw"),
+                    record.get("network_ports"),
+                    record.get("mounting_depth_m"),
+                    record.get("available_ru"),
+                    source or "STDC Site Survey",
+                    now,
+                ),
+            )
+    return len(records)
+
+
+def delete_site_evidence(position_id: str) -> bool:
+    with database() as connection:
+        res = connection.execute("DELETE FROM site_evidence WHERE position_id = ?", (position_id,))
+        return res.rowcount > 0
+
+
+def get_llm_cache(cache_key: str) -> dict | None:
+    import json
+    with database() as connection:
+        row = connection.execute(
+            "SELECT payload FROM llm_cache WHERE cache_key = ?", (cache_key,)
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            return json.loads(row["payload"])
+        except Exception:
+            return None
+
+
+def set_llm_cache(cache_key: str, provider: str, model: str, payload: dict) -> None:
+    import json
+    with database() as connection:
+        connection.execute(
+            "INSERT INTO llm_cache (cache_key, provider, model, payload, created_at) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(cache_key) DO UPDATE SET "
+            "provider = excluded.provider, model = excluded.model, payload = excluded.payload, created_at = excluded.created_at",
+            (cache_key, provider, model, json.dumps(payload, default=str), datetime.now(timezone.utc).isoformat()),
+        )
+
+
 def delete(project_id: UUID) -> bool:
     with database() as connection:
+        connection.execute(
+            "DELETE FROM floor_allocations WHERE owner_kind = 'project' AND owner_id = ?",
+            (str(project_id),),
+        )
         result = connection.execute("DELETE FROM projects WHERE id = ?", (str(project_id),))
         return result.rowcount > 0
 
@@ -182,6 +351,7 @@ def get_colocation(reservation_id: UUID) -> dict | None:
 def create_colocation(state: ColocationReservationState) -> dict:
     reservation_id = uuid4()
     with database() as connection:
+        _sync_allocations(connection, "colocation", str(reservation_id), state.title, state.confirmed)
         connection.execute(
             "INSERT INTO colocation_reservations VALUES (?, ?, ?, ?, ?)",
             (
@@ -197,6 +367,10 @@ def create_colocation(state: ColocationReservationState) -> dict:
 
 def delete_colocation(reservation_id: UUID) -> bool:
     with database() as connection:
+        connection.execute(
+            "DELETE FROM floor_allocations WHERE owner_kind = 'colocation' AND owner_id = ?",
+            (str(reservation_id),),
+        )
         result = connection.execute(
             "DELETE FROM colocation_reservations WHERE id = ?", (str(reservation_id),)
         )
@@ -212,6 +386,7 @@ def project(project_id: UUID) -> dict | None:
 def create(state: ProjectState) -> dict:
     project_id = uuid4()
     with database() as connection:
+        _sync_allocations(connection, "project", str(project_id), state.requirements.project, state.confirmed)
         connection.execute(
             "INSERT INTO projects VALUES (?, ?, ?, 1, ?)",
             (str(project_id), state.requirements.project, datetime.now(timezone.utc).isoformat(),
@@ -222,13 +397,19 @@ def create(state: ProjectState) -> dict:
 
 def update(project_id: UUID, payload: ProjectUpdate) -> dict | None:
     with database() as connection:
-        result = connection.execute(
+        row = connection.execute("SELECT * FROM projects WHERE id = ?", (str(project_id),)).fetchone()
+        if not row:
+            return None
+        if row["revision"] != payload.revision:
+            raise ProjectConflict("This project changed in another session. Reopen it before saving.")
+        _sync_allocations(
+            connection, "project", str(project_id), payload.state.requirements.project, payload.state.confirmed
+        )
+        connection.execute(
             "UPDATE projects SET title = ?, updated_at = ?, revision = revision + 1, content = ? "
             "WHERE id = ? AND revision = ?",
             (payload.state.requirements.project, datetime.now(timezone.utc).isoformat(),
              payload.state.model_dump_json(), str(project_id), payload.revision),
         )
-        row = connection.execute("SELECT * FROM projects WHERE id = ?", (str(project_id),)).fetchone()
-        if row and result.rowcount == 0:
-            raise ProjectConflict("This project changed in another session. Reopen it before saving.")
-        return _value(row) if row else None
+        updated = connection.execute("SELECT * FROM projects WHERE id = ?", (str(project_id),)).fetchone()
+        return _value(updated) if updated else None

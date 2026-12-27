@@ -4,17 +4,16 @@ import { buildRack, read, remove, update } from './api';
 import Requirements, { initialRequirements } from './Requirements';
 import Compare from './Compare';
 import RackStudio, { Chassis, formatMoney } from './RackStudio';
+import { StudioElevation } from './StudioArtwork';
 import Floor from './Floor';
 import Evaluation from './Evaluation';
 import CatalogView from './CatalogView';
 import CustomerRequest from './CustomerRequest';
 import GuideDrawer from './GuideDrawer';
-import { getRoleInfo } from './equipmentInfo';
 import { AppErrorBoundary } from './ErrorBoundary';
 import {
   ArrowRightIcon,
   BarChartIcon,
-  CheckIcon,
   DatabaseIcon,
   DownloadIcon,
   ExternalLinkIcon,
@@ -22,27 +21,23 @@ import {
   LayersIcon,
   PlusIcon,
   PrinterIcon,
-  SaveIcon,
   ServerIcon,
-  SparklesIcon,
+  SlidersIcon,
   TrashIcon,
   XIcon,
 } from './Icons';
 import './styles.css';
+import './premium.css';
+import './studio.css';
+import './graphite.css';
 
-const TOP_WORKSPACES = [
-  { id: 'workspace', label: 'Workspace', icon: LayersIcon },
+const PROJECT_NAV = [
   { id: 'projects', label: 'Projects', icon: FolderIcon },
-  { id: 'catalog', label: 'Catalogue', icon: DatabaseIcon },
-  { id: 'evaluation', label: 'Benchmarks', icon: BarChartIcon },
-];
-
-const FLOW_STEPS = [
-  { id: 'requirements', num: 1, label: 'Workload' },
-  { id: 'compare', num: 2, label: 'Compare' },
-  { id: 'studio', num: 3, label: 'Rack Studio' },
-  { id: 'floor', num: 4, label: 'STDC Floor' },
-  { id: 'bom', num: 5, label: 'Bill of Materials' },
+  { id: 'intake', label: 'Intake', icon: SlidersIcon },
+  { id: 'compare', label: 'Compare', icon: BarChartIcon },
+  { id: 'studio', label: 'Rack Studio', icon: ServerIcon },
+  { id: 'floor', label: 'STDC Floor', icon: LayersIcon },
+  { id: 'bom', label: 'Proposal', icon: PrinterIcon },
 ];
 
 function download(name, type, data) {
@@ -208,11 +203,6 @@ function Bom({ report, requirements, design, active, catalog, confirmed, complet
     : (requirements?.totals || { cpu: 0, ram_gb: 0, storage_tb: 0 });
   const rackUnits = requirements?.rack_units || 42;
   const previewRack = design?.racks?.find(r => r.id === previewId) || design?.racks?.[0];
-  const previewItems = (previewRack?.items || [])
-    .filter(item => item.start_u !== null && catalog[item.sku])
-    .sort((a, b) => b.start_u - a.start_u);
-  const hostCount = (design?.racks || []).flatMap(r => r.items).filter(item =>
-    ['compute', 'storage', 'accelerator'].includes(catalog[item.sku]?.category)).length;
   const totalPowerKw = ((report?.totals?.watts || 0) / 1000).toFixed(2);
 
   const exportCsv = () => download('rackcraft-bill-of-materials.csv', 'text/csv;charset=utf-8',
@@ -226,9 +216,9 @@ function Bom({ report, requirements, design, active, catalog, confirmed, complet
     <section className="fade-in">
       <div className="page-heading studio-heading">
         <div>
-          <span className="eyebrow">Step 5 of 5 · Proposal output</span>
-          <h1>Bill of materials</h1>
-          <p>{project}</p>
+          <div className="premium-proposal-title"><h1>Proposal review</h1>
+            <span className="premium-draft">Draft</span>
+          </div>
         </div>
         <div className="actions exports">
           <button className="secondary" disabled={!entries.length} onClick={exportCsv}>
@@ -239,7 +229,7 @@ function Bom({ report, requirements, design, active, catalog, confirmed, complet
             <DownloadIcon size={15} /> JSON
           </button>
           <button className="primary" disabled={!entries.length} onClick={() => window.print()}>
-            <PrinterIcon size={15} /> Print / PDF
+            <PrinterIcon size={15} /> Export PDF
           </button>
         </div>
       </div>
@@ -271,15 +261,16 @@ function Bom({ report, requirements, design, active, catalog, confirmed, complet
                     <tr key={item.sku}>
                       <th>
                         <div className="bom-item-cell">
-                          {spec && <div className="bom-thumb"><Chassis spec={spec} compact /></div>}
+                          {spec && <div className={`bom-thumb${spec.category === 'enclosure' ? ' premium-cabinet-thumb' : ''}`}>
+                            {spec.category !== 'enclosure' && <Chassis spec={spec} compact />}
+                          </div>}
                           <div>
                             <div className="bom-title-row">
                               <span className="bom-name">{item.name}</span>
-                              {spec && <span className={`role-pill ${getRoleInfo(spec.category).colorClass}`}>{getRoleInfo(spec.category).label}</span>}
                             </div>
                             <small>
-                              {spec && <span className="bom-purpose">{getRoleInfo(spec.category).purpose} </span>}
-                              <code>{item.sku}</code>
+                              {spec && <span>{spec.usable_u || spec.u}U · </span>}
+                              <span>{item.sku}</span>
                               {item.source_url && (
                                 <> · <a href={item.source_url} target="_blank" rel="noreferrer">Datasheet <ExternalLinkIcon size={11} /></a></>
                               )}
@@ -313,8 +304,7 @@ function Bom({ report, requirements, design, active, catalog, confirmed, complet
 
         <aside className="panel bom-preview">
           <div className="stage-header">
-            <strong>Visual rack summary</strong>
-            <span className="pill mint">{hostCount} hosts</span>
+            <h2>{project}</h2>
           </div>
           {design?.racks?.length > 1 && (
             <div className="bom-rack-switcher">
@@ -330,39 +320,17 @@ function Bom({ report, requirements, design, active, catalog, confirmed, complet
               ))}
             </div>
           )}
-          <div className="bom-rack-frame" aria-label="Visual rack elevation preview">
-            <div className="cabinet-brand">{previewRack?.id || 'RACKCRAFT'}</div>
-            <div className="bom-mini-rack" style={{ '--rack-units': Math.min(rackUnits, 42) }}>
-              {previewItems.length === 0 ? (
-                <p className="muted-note" style={{ padding: '24px 12px', textAlign: 'center' }}>Empty rack</p>
-              ) : (
-                previewItems.map(item => {
-                  const spec = catalog[item.sku];
-                  return (
-                    <div key={item.id} className="bom-mini-unit" style={{ flex: Math.max(1, spec.u) }} title={`${spec.name} · U${item.start_u}`}>
-                      <Chassis spec={spec} compact />
-                      <span>U{item.start_u}</span>
-                    </div>
-                  );
-                })
-              )}
-            </div>
+          <div className="proposal-elevation" role="img" aria-label={`Equipment elevation for ${previewRack?.id || 'rack'}`}>
+            <StudioElevation key={previewRack?.id} rack={previewRack} rackUnits={rackUnits} catalog={catalog} />
           </div>
-          <div className="kpi-pair bom-side-kpis">
-            <div className="kpi-tile ok">
-              <span className="kpi-label">TOTAL HOSTS</span>
-              <strong>{hostCount}</strong>
-              <small>across {rackCount} rack{rackCount === 1 ? '' : 's'}</small>
-            </div>
-            <div className="kpi-tile ok">
-              <span className="kpi-label">TOTAL POWER</span>
-              <strong>{totalPowerKw} kW</strong>
-              <small>est. peak load</small>
-            </div>
-          </div>
-          <button className="primary" style={{ width: '100%' }} disabled={!entries.length} onClick={() => window.print()}>
-            <PrinterIcon size={15} /> Export PDF summary
-          </button>
+          <dl className="premium-proposal-totals">
+            <div><dt>Racks</dt><dd>{rackCount}</dd></div>
+            <div><dt>Equipment load</dt><dd>{totalPowerKw} kW</dd></div>
+            <div><dt>Estimate</dt><dd>{formatMoney(report?.totals.cost)}</dd></div>
+          </dl>
+          <p className="premium-warning">{Object.keys(confirmed).length !== rackCount
+            ? 'Floor placement is pending.'
+            : 'Placement confirmed in this planning draft.'}</p>
         </aside>
       </div>
     </section>
@@ -370,7 +338,7 @@ function Bom({ report, requirements, design, active, catalog, confirmed, complet
 }
 
 function App() {
-  const [tab, setTab] = useState('intake');
+  const [tab, setTab] = useState('requirements');
   const [requirements, setRequirements] = useState(initialRequirements);
   const [configuration, setConfiguration] = useState(null);
   const [catalog, setCatalog] = useState({});
@@ -402,6 +370,18 @@ function App() {
   const [restoredReservation, setRestoredReservation] = useState(null);
 
   useEffect(() => {
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  }, [tab]);
+
+  function refreshFloor(excludeId) {
+    const target = excludeId !== undefined ? excludeId : saved?.id;
+    const qs = target ? `?exclude_project_id=${encodeURIComponent(target)}` : '';
+    read('/floor' + qs)
+      .then(site => setFloor(site))
+      .catch(() => {});
+  }
+
+  useEffect(() => {
     Promise.all([read('/catalog'), read('/floor')])
       .then(([data, site]) => {
         setCatalog(Object.fromEntries(data.items.map(item => [item.id, item])));
@@ -426,8 +406,9 @@ function App() {
     setGenSeconds(0);
   }
 
-  async function generate(overrideEngine) {
+  async function generate(overrideEngine, overrideRequirements) {
     const selectedEngine = typeof overrideEngine === 'string' ? overrideEngine : engine;
+    const reqPayload = overrideRequirements || requirements;
     if (genAbortRef.current) {
       genAbortRef.current.abort();
       genAbortRef.current = null;
@@ -444,9 +425,9 @@ function App() {
     setGenSeconds(0);
     const tickId = window.setInterval(() => setGenSeconds(s => s + 1), 1000);
     try {
-      const result = await read('/designs/generate?engine=' + selectedEngine, requirements, controller.signal);
+      const result = await read('/designs/generate?engine=' + selectedEngine, reqPayload, controller.signal);
       if (genAbortRef.current !== controller) return;
-      setConfiguration(structuredClone(requirements));
+      setConfiguration(structuredClone(reqPayload));
       setResults(result);
       setDesign(null);
       setOption(null);
@@ -471,6 +452,13 @@ function App() {
         setGenSeconds(0);
       }
     }
+  }
+
+  function adjustBudgetAndGenerate(nextBudget) {
+    const base = configuration || requirements;
+    const nextRequirements = { ...base, budget_usd: nextBudget };
+    setRequirements(nextRequirements);
+    generate(engine, nextRequirements);
   }
 
   function selectOption(candidate) {
@@ -710,6 +698,8 @@ function App() {
     setEditHistory(prev => prev.slice(0, -1));
     setDesign(last.design);
     setReport(last.report);
+    if (last.configuration) setConfiguration(last.configuration);
+    if (last.requirements) setRequirements(last.requirements);
     setSaveStatus('');
     setError('');
   }
@@ -719,10 +709,14 @@ function App() {
     modify(rackId, []);
   }
 
-  function applyFixedDesign(nextDesign, nextReport) {
-    setEditHistory(prev => [...prev.slice(-19), { design, report }]);
+  function applyFixedDesign(nextDesign, nextReport, nextRequirements) {
+    setEditHistory(prev => [...prev.slice(-19), { design, report, configuration, requirements }]);
     setDesign(nextDesign);
     setReport(nextReport);
+    if (nextRequirements) {
+      setConfiguration(nextRequirements);
+      setRequirements(nextRequirements);
+    }
     setCompleted(nextDesign.racks.map(r => r.id));
     setSaveStatus('');
     setError('');
@@ -835,130 +829,69 @@ function App() {
     setError('');
   }
 
-  const inWorkspace = tab === 'intake' || FLOW_STEPS.some(s => s.id === tab);
-  const inFlow = FLOW_STEPS.some(s => s.id === tab);
-  const currentWorkspace = inWorkspace ? 'workspace' : tab;
-
   const stepEnabled = id =>
-    id === 'requirements' ||
+    ['projects', 'intake', 'requirements', 'catalog', 'evaluation'].includes(id) ||
     (id === 'compare' && Boolean(results)) ||
     (['studio', 'floor', 'bom'].includes(id) && Boolean(design));
 
-  const stepDone = id => {
-    if (id === 'requirements') return Boolean(configuration);
-    if (id === 'compare') return Boolean(design);
-    if (id === 'studio') return Boolean(design && completed.length === design.racks.length);
-    if (id === 'floor') return Boolean(design && Object.keys(confirmed).length === design.racks.length);
-    return false;
-  };
+  function navigate(id) {
+    setTab(id);
+    setError('');
+  }
+
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [tab]);
+
+  const section = tab === 'requirements' ? 'intake' : tab;
+  const projectTitle = configuration?.project || requirements.project || 'Untitled project';
 
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <button type="button" className="wordmark" onClick={() => setTab('requirements')} aria-label="RackCraft home">
-          <span className="mark" aria-hidden="true"><i /><i /><i /></span>
-          Rack<span>Craft</span>
+    <div className={`app-shell premium-shell${tab === 'studio' ? ' studio-shell' : ''}`}>
+      <aside className="premium-rail">
+        <button type="button" className="premium-wordmark" onClick={() => navigate('projects')} aria-label="RackCraft home">
+          <span className="brand-mark" aria-hidden="true"><ServerIcon size={17} /></span>
+          <span>RackCraft</span>
         </button>
-
-        <nav className="workspace-nav" aria-label="Workspaces">
-          {TOP_WORKSPACES.map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              type="button"
-              disabled={busy}
-              className={currentWorkspace === id ? 'current' : ''}
-              onClick={() => {
-                setTab(id === 'workspace' ? (design ? 'studio' : results ? 'compare' : 'intake') : id);
-                setError('');
-              }}
-            >
-              <Icon size={15} /> {label}
+        <nav className="premium-nav" aria-label="Project workflow">
+          {PROJECT_NAV.map(({ id, label, icon: Icon }) => (
+            <button key={id} type="button" disabled={busy || !stepEnabled(id)}
+              aria-current={section === id ? 'page' : undefined}
+              onClick={() => navigate(id === 'intake' ? (tab === 'intake' ? 'intake' : 'requirements') : id)}>
+              <Icon size={18} /> <span>{label}</span>
             </button>
           ))}
         </nav>
-
-        <div className="topbar-right">
-          {engines && (
-            <span
-              className={`engine-pill ${engines.model_available ? 'live' : ''}`}
-              title={engines.model_available ? `Active AI engine: ${engines.provider} / ${engines.model}` : 'Deterministic rule-based sizing active'}
-            >
-              <span className="status-dot" />
-              <SparklesIcon size={13} />
-              {engines.model_available ? `${engines.provider} · ${engines.model}` : 'Rule-based'}
-            </span>
-          )}
-          {design && (
-            <button className="secondary save-project" onClick={save} disabled={busy} aria-label="Save project">
-              <SaveIcon size={14} /> {saveStatus === 'Saved' ? 'Saved' : 'Save'}
-            </button>
-          )}
-          <button className="ghost-btn" onClick={() => setGuideOpen(true)} title="Open interactive RackCraft guide">
-            ? Guide
-          </button>
-          <button className="ghost-btn" onClick={newProject} disabled={busy} title="Start a new design">
-            <PlusIcon size={15} /> New
-          </button>
+        <nav className="premium-nav premium-utilities" aria-label="Resources">
+          <button type="button" disabled={busy} aria-current={tab === 'catalog' ? 'page' : undefined} onClick={() => navigate('catalog')}><DatabaseIcon size={17} /> <span>Catalogue</span></button>
+          <button type="button" disabled={busy} aria-current={tab === 'evaluation' ? 'page' : undefined} onClick={() => navigate('evaluation')}><BarChartIcon size={17} /> <span>Benchmarks</span></button>
+          <button type="button" onClick={() => setGuideOpen(true)}><span aria-hidden="true" className="premium-help">?</span> <span>Guide</span></button>
+        </nav>
+      </aside>
+      <header className="premium-project-bar">
+        <div className="premium-breadcrumb">
+          <button type="button" disabled={busy} onClick={() => navigate('projects')}>Projects</button>
+          {tab !== 'projects' && <><span aria-hidden="true">/</span><strong>{projectTitle}</strong></>}
         </div>
+        {design ? (
+          <button className="primary save-project" onClick={save} disabled={busy} aria-label="Save project">
+            {saveStatus === 'Saved' ? 'Saved' : 'Save'}
+          </button>
+        ) : (
+          <button className="secondary" onClick={newProject} disabled={busy}><PlusIcon size={15} /> New project</button>
+        )}
       </header>
 
-      {inWorkspace && (tab === 'intake' || tab === 'requirements') && (
-        <div className="workspace-mode-bar">
-          <div className="workspace-mode-inner">
-            <button
-              type="button"
-              className={`mode-switch-card${tab === 'intake' ? ' active' : ''}`}
-              onClick={() => setTab('intake')}
-            >
-              <SparklesIcon size={16} />
-              <div>
-                <strong>Power / Colocation Advisor</strong>
-                <small>20 kW power split, rack count, or partial 12U colocation → STDC floor map</small>
-              </div>
-            </button>
-            <button
-              type="button"
-              className={`mode-switch-card${tab === 'requirements' ? ' active' : ''}`}
-              onClick={() => setTab('requirements')}
-            >
-              <LayersIcon size={16} />
-              <div>
-                <strong>Turnkey Hardware Build</strong>
-                <small>Size servers, compare options, assemble 42U racks, place on floor &amp; export BoM</small>
-              </div>
-            </button>
-          </div>
-        </div>
-      )}
-
-      {inFlow && (
-        <nav className="stepper-bar" aria-label="Design workflow steps">
-          <div className="stepper-inner">
-            {FLOW_STEPS.map((step, index) => {
-              const isCurrent = tab === step.id;
-              const isDone = stepDone(step.id) && !isCurrent;
-              const disabled = busy || !stepEnabled(step.id);
-              return (
-                <React.Fragment key={step.id}>
-                  <button
-                    type="button"
-                    disabled={disabled}
-                    aria-current={isCurrent ? 'step' : undefined}
-                    className={`step-pill${isCurrent ? ' current' : ''}${isDone ? ' done' : ''}`}
-                    onClick={() => { setTab(step.id); setError(''); }}
-                  >
-                    <span className="step-num">{isDone ? <CheckIcon size={12} /> : step.num}</span>
-                    <span className="step-label">{step.label}</span>
-                  </button>
-                  {index < FLOW_STEPS.length - 1 && <span className={`step-connector${isDone ? ' done' : ''}`} aria-hidden="true" />}
-                </React.Fragment>
-              );
-            })}
-          </div>
-        </nav>
-      )}
-
-      <main>
+      <main key={tab} className={`premium-main workspace-${tab}`}>
+        {['intake', 'requirements'].includes(tab) && (
+          <>
+            <div className="page-heading premium-intake-heading"><h1>Customer request</h1></div>
+            <div className="premium-mode" role="group" aria-label="Intake mode">
+              <button type="button" aria-pressed={tab === 'requirements'} disabled={busy} onClick={() => navigate('requirements')}>Turnkey hardware</button>
+              <button type="button" aria-pressed={tab === 'intake'} disabled={busy} onClick={() => navigate('intake')}>Colocation</button>
+            </div>
+          </>
+        )}
         {error && (
           <div className="error-banner" role="alert">
             <span>{error}</span>
@@ -973,6 +906,7 @@ function App() {
             floor={floor}
             engines={engines}
             onLaunchDesignFlow={launchDesignFlow}
+            onRefreshFloor={refreshFloor}
             restoredReservation={restoredReservation}
             onClearRestored={() => setRestoredReservation(null)}
           />
@@ -1004,12 +938,14 @@ function App() {
             requirements={configuration}
             catalog={catalog}
             onSelect={selectOption}
+            onAdjustBudget={adjustBudgetAndGenerate}
           />
         )}
 
         {tab === 'studio' && design && (
           <RackStudio
             design={design}
+            plannedDesign={option?.design}
             requirements={configuration}
             active={active}
             setActive={setActive}
@@ -1047,6 +983,8 @@ function App() {
             plannedReport={option.report}
             report={report}
             confirmed={confirmed}
+            savedProjectId={saved?.id || null}
+            onRefreshFloor={refreshFloor}
             onConfirm={confirm}
             onUndo={undo}
             onNextStudio={rackId => { setActive(rackId); setTab('studio'); }}

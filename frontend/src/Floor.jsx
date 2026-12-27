@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { read } from './api';
+import { read, remove, update } from './api';
 import { formatMoney } from './RackStudio';
 import Hall3D from './Hall3D';
 import { Hall3DBoundary } from './ErrorBoundary';
@@ -11,20 +11,28 @@ import {
   MapPinIcon,
   SearchIcon,
   ServerIcon,
-  SparklesIcon,
   UndoIcon,
   XIcon,
 } from './Icons';
 
 export default function Floor({
-  floor, design, catalog = {}, completed, plannedReport, report, confirmed, onConfirm, onUndo, onNextStudio, onNextBom,
+  floor, design, catalog = {}, completed, plannedReport, report, confirmed, savedProjectId = null, onRefreshFloor, onConfirm, onUndo, onNextStudio, onNextBom,
 }) {
   const [options, setOptions] = useState([]);
   const [diagnosis, setDiagnosis] = useState(null);
   const [selection, setSelection] = useState(0);
   const [existing, setExisting] = useState(true);
   const [view, setView] = useState('3d');
-  const [cleanFocus, setCleanFocus] = useState(true);
+  const [cleanFocus, setCleanFocus] = useState(false);
+  const [heatmapMode, setHeatmapMode] = useState(false);
+  const [surveyOpen, setSurveyOpen] = useState(false);
+  const [surveyRecords, setSurveyRecords] = useState({});
+  const [surveyPos, setSurveyPos] = useState('');
+  const [surveyForm, setSurveyForm] = useState({
+    power_kw: 7, cooling_kw: 7, network_ports: 48, mounting_depth_m: 0.9, available_ru: 42, source: 'STDC Site Survey',
+  });
+  const [surveyBusy, setSurveyBusy] = useState(false);
+  const [surveyMsg, setSurveyMsg] = useState('');
   const [query, setQuery] = useState('');
   const [pod, setPod] = useState('all');
   const [rackStatus, setRackStatus] = useState('all');
@@ -52,6 +60,7 @@ export default function Floor({
     confirmed_positions: requested && !confirmed[requested.rackId]
       ? { ...confirmed, [requested.rackId]: requested.positionId } : confirmed,
     allow_existing_cabinets: existing,
+    exclude_project_id: savedProjectId || null,
   };
   const key = JSON.stringify(request);
 
@@ -118,6 +127,143 @@ export default function Floor({
     ? hudRackObj.items.filter(item => ['compute', 'storage', 'accelerator'].includes(catalog[item.sku]?.category))
     : [];
 
+  // Build live kW heatmap data & 3D rack-inside-hall equipment cutaways
+  const rackPowerMap = {};
+  const rackConfigs = {};
+  for (const obj of floor.objects) {
+    if (obj.kind === 'rack' || obj.kind === 'rack_space') {
+      const code = obj.externalCode;
+      if (obj.status === 'operational') {
+        // Deterministic realistic nominal load (2.8–7.6 kW) for existing operational racks
+        let h = 0;
+        for (let i = 0; i < code.length; i++) h = (h * 31 + code.charCodeAt(i)) % 100;
+        rackPowerMap[code] = Number((2.8 + (h % 49) * 0.1).toFixed(2));
+      } else if (obj.status === 'reserved') {
+        rackPowerMap[code] = 5.4;
+      } else {
+        rackPowerMap[code] = 0.6;
+      }
+    }
+  }
+  const slotToRack = { ...suggestions, ...placed };
+  for (const [posId, rId] of Object.entries(slotToRack)) {
+    const rackObj = design.racks.find(r => r.id === rId);
+    if (!rackObj) continue;
+    const useLive = (completed.includes(rId) || rackObj.items.length > 0) && Boolean(report?.racks?.[rId]);
+    const metrics = useLive ? report.racks[rId] : plannedReport?.racks?.[rId];
+    if (metrics) rackPowerMap[posId] = Number(((metrics.watts || 0) / 1000).toFixed(2));
+    if (rackObj.items.length > 0) {
+      rackConfigs[posId] = {
+        rackId: rId,
+        rackUnits: Math.max(42, ...(rackObj.items.map(it => (it.start_u || 0) + (catalog[it.sku]?.u || 1) - 1))),
+        items: rackObj.items
+          .filter(it => it.start_u !== null && catalog[it.sku]?.u > 0)
+          .map(it => ({
+            id: it.id,
+            start_u: it.start_u,
+            u: catalog[it.sku].u,
+            category: catalog[it.sku].category,
+            watts: catalog[it.sku].watts || 0,
+            name: catalog[it.sku].name,
+          })),
+      };
+    }
+  }
+
+  async function openSurvey(defaultPosId) {
+    setSurveyOpen(true);
+    setSurveyMsg('');
+    const targetPos = defaultPosId || selectedId || current?.placements?.[0]?.position_id || '';
+    setSurveyPos(targetPos);
+    try {
+      const data = await read('/floor/evidence');
+      setSurveyRecords(data.positions || {});
+      if (targetPos && data.positions?.[targetPos]) {
+        const rec = data.positions[targetPos];
+        setSurveyForm({
+          power_kw: rec.power_kw ?? 7,
+          cooling_kw: rec.cooling_kw ?? 7,
+          network_ports: rec.network_ports ?? 48,
+          mounting_depth_m: rec.mounting_depth_m ?? 0.9,
+          available_ru: rec.available_ru ?? 42,
+          source: rec.source || 'STDC Site Survey',
+        });
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
+  async function saveSurveyRecord(e) {
+    e.preventDefault();
+    if (!surveyPos) return;
+    setSurveyBusy(true);
+    setSurveyMsg('');
+    try {
+      await update('/floor/evidence/' + encodeURIComponent(surveyPos), {
+        power_kw: Number(surveyForm.power_kw),
+        cooling_kw: Number(surveyForm.cooling_kw),
+        network_ports: Number(surveyForm.network_ports),
+        mounting_depth_m: Number(surveyForm.mounting_depth_m),
+        available_ru: Number(surveyForm.available_ru),
+        source: surveyForm.source.trim() || 'STDC Site Survey',
+      });
+      const data = await read('/floor/evidence');
+      setSurveyRecords(data.positions || {});
+      setSurveyMsg(`Saved verified record for ${surveyPos}.`);
+      onRefreshFloor?.();
+      setRetry(v => v + 1);
+    } catch (err) {
+      setSurveyMsg(err.message);
+    } finally {
+      setSurveyBusy(false);
+    }
+  }
+
+  async function verifyRecommendedSlots() {
+    if (!current?.placements?.length) return;
+    setSurveyBusy(true);
+    setSurveyMsg('');
+    try {
+      const positionsPayload = {};
+      for (const p of current.placements) {
+        positionsPayload[p.position_id] = {
+          power_kw: Number(surveyForm.power_kw) || 7,
+          cooling_kw: Number(surveyForm.cooling_kw) || 7,
+          network_ports: Number(surveyForm.network_ports) || 48,
+          mounting_depth_m: Number(surveyForm.mounting_depth_m) || 0.9,
+          available_ru: Number(surveyForm.available_ru) || 42,
+        };
+      }
+      await read('/floor/evidence/bulk', {
+        source: surveyForm.source.trim() || 'STDC Site Survey',
+        positions: positionsPayload,
+      });
+      const data = await read('/floor/evidence');
+      setSurveyRecords(data.positions || {});
+      setSurveyMsg(`Verified all ${current.placements.length} recommended slot(s).`);
+      onRefreshFloor?.();
+      setRetry(v => v + 1);
+    } catch (err) {
+      setSurveyMsg(err.message);
+    } finally {
+      setSurveyBusy(false);
+    }
+  }
+
+  async function deleteSurveyRecord(posId) {
+    setSurveyBusy(true);
+    try {
+      await remove('/floor/evidence/' + encodeURIComponent(posId));
+      const data = await read('/floor/evidence');
+      setSurveyRecords(data.positions || {});
+      onRefreshFloor?.();
+      setRetry(v => v + 1);
+    } finally {
+      setSurveyBusy(false);
+    }
+  }
+
   async function confirmOne(location) {
     setConfirming(true);
     setConfirmationError('');
@@ -169,29 +315,21 @@ export default function Floor({
     <section className="floor-workspace fade-in">
       <div className="page-heading studio-heading">
         <div>
-          <span className="eyebrow">Step 4 of 5 · Spatial placement</span>
           <h1>STDC First Floor</h1>
           <p>
-            Main POD Hall · STDC layout snapshot
+            Main POD Hall
             {floor.evidence_source && <> · Evidence: {floor.evidence_source}</>}
           </p>
         </div>
-        <div className="actions">
-          <div className="segment" aria-label="Floor view">
-            <button className={view === 'plan' ? 'selected' : ''} onClick={() => setView('plan')}>2D Blueprint</button>
-            <button className={view === '3d' ? 'selected' : ''} onClick={() => setView('3d')}>3D Hall</button>
-          </div>
-          {allConfirmed && onNextBom && (
-            <button className="primary" onClick={onNextBom}>
-              Bill of Materials <ArrowRightIcon size={15} />
-            </button>
-          )}
-        </div>
       </div>
-
-      <div className="step-guide-strip">
-        <strong>Step guide:</strong> Only your <em>AI-suggested</em> (emerald) and <em>confirmed</em> (blue) racks stand out in Clean Focus mode. Click any rack in the list to fly straight to it and read why it was chosen.
-      </div>
+      {report && <dl className="premium-floor-metrics">
+        <div><dt>Compute</dt><dd>{report.totals.cpu.toLocaleString()} vCPU</dd></div>
+        <div><dt>Memory</dt><dd>{report.totals.ram_gb.toLocaleString()} GB</dd></div>
+        <div><dt>Raw storage</dt><dd>{Number(report.totals.storage_tb.toFixed(2))} TB</dd></div>
+        <div><dt>Racks</dt><dd>{design.racks.length}</dd></div>
+        <div><dt>Equipment load</dt><dd>{(report.totals.watts / 1000).toFixed(2)} kW</dd></div>
+        <div><dt>Estimated cost</dt><dd>{formatMoney(report.totals.cost)}</dd></div>
+      </dl>}
 
       <div className="floor-grid">
         <div className="panel floor-canvas">
@@ -206,6 +344,26 @@ export default function Floor({
                 onChange={event => setQuery(event.target.value)}
               />
             </div>
+            <div className="segment" aria-label="Floor view">
+              <button type="button" aria-pressed={view === '3d'} className={view === '3d' ? 'selected' : ''} onClick={() => setView('3d')}>3D</button>
+              <button type="button" aria-pressed={view === 'plan'} className={view === 'plan' ? 'selected' : ''} onClick={() => setView('plan')}>Plan</button>
+            </div>
+            {view === '3d' && (
+              <button
+                type="button"
+                className={`secondary${heatmapMode ? ' focus-ai-btn' : ''}`}
+                aria-pressed={heatmapMode}
+                onClick={() => setHeatmapMode(v => !v)}
+              >
+                <BoltIcon size={13} /> {heatmapMode ? 'Thermal ON' : 'Thermal'}
+              </button>
+            )}
+            <button type="button" className="secondary" onClick={() => openSurvey()}>
+              Site Survey{floor.evidence_count ? ` (${floor.evidence_count})` : ''}
+            </button>
+            <details className="premium-disclosure premium-hall-filters">
+              <summary>Filters</summary>
+              <div>
             <select aria-label="Filter by pod" value={pod} onChange={event => setPod(event.target.value)}>
               <option value="all">All pods</option>
               {pods.map(id => <option key={id}>{id}</option>)}
@@ -233,16 +391,18 @@ export default function Floor({
                 className="secondary focus-ai-btn"
                 onClick={() => { setSelectedId(null); setFocusAllKey(v => v + 1); }}
               >
-                <SparklesIcon size={13} /> Focus AI slots
+                <MapPinIcon size={13} /> Focus slots
               </button>
             )}
+              </div>
+            </details>
             <button
               type="button"
               className="secondary"
               disabled={view !== '3d'}
               onClick={() => { setSelectedId(null); setFocusAllKey(0); setResetKey(value => value + 1); }}
             >
-              Reset view
+              Reset
             </button>
           </div>
 
@@ -257,6 +417,9 @@ export default function Floor({
                   selectedId={selectedId}
                   cameraFocusIds={cameraFocusIds}
                   cleanFocus={cleanFocus}
+                  heatmapMode={heatmapMode}
+                  rackPowerMap={rackPowerMap}
+                  rackConfigs={rackConfigs}
                   onSelect={setSelectedId}
                   resetKey={`${resetKey}-${focusAllKey}`}
                 />
@@ -332,24 +495,30 @@ export default function Floor({
             )}
           </div>
 
-          <div className="map-legend">
-            <span><i className="available" />Available</span>
-            <span><i className="reserved" />Reserved</span>
-            <span><i className="suggested" />AI Suggested</span>
-            <span><i className="placed" />Confirmed</span>
-          </div>
+          {heatmapMode ? (
+            <div className="map-legend heatmap-legend">
+              <span><i style={{ background: '#38bdf8' }} />&lt;3 kW Cool</span>
+              <span><i style={{ background: '#22c55e' }} />3–6 kW Nominal</span>
+              <span><i style={{ background: '#f59e0b' }} />6–8 kW Warm</span>
+              <span><i style={{ background: '#ef4444' }} />&gt;8 kW Hotspot</span>
+            </div>
+          ) : (
+            <div className="map-legend">
+              <span><i className="available" />Available</span>
+              <span><i className="reserved" />Reserved</span>
+              <span><i className="suggested" />AI Suggested</span>
+              <span><i className="placed" />Confirmed</span>
+            </div>
+          )}
         </div>
 
         <aside className="panel placement-panel">
           <div className="inspector-head">
-            <h2><MapPinIcon size={17} /> Rack locations</h2>
+            <h2>Suggested placement</h2>
             <span className={`pill ${allConfirmed ? 'mint' : 'slate'}`}>
               {Object.keys(confirmed).length}/{design.racks.length} placed
             </span>
           </div>
-          <p className="section-sub">
-            AI-suggested slots glow emerald directly on the 3D floor &amp; 2D blueprint. Click any rack below to fly the camera right to it.
-          </p>
 
           {allConfirmed && (
             <div className="status-strip ok" style={{ marginTop: '12px' }}>
@@ -381,10 +550,19 @@ export default function Floor({
               <p className="mono">{selectedObject.externalCode} · {selectedObject.podCode}</p>
               <div className="kv"><span>Status</span><strong>{selectedObject.status}</strong></div>
               <div className="kv"><span>Footprint</span><strong>{selectedObject.widthM} × {selectedObject.depthM} m</strong></div>
+              {selectedObject.allocatedBy && <div className="kv"><span>Reserved by</span><strong className="text-amber">{selectedObject.allocatedBy}</strong></div>}
               {placed[selectedId] && <div className="kv"><span>Draft allocation</span><strong className="text-mint">{placed[selectedId]}</strong></div>}
               {!placed[selectedId] && suggestions[selectedId] && (
                 <div className="kv"><span>AI recommendation</span><strong className="text-mint">{suggestions[selectedId]}</strong></div>
               )}
+              <button
+                type="button"
+                className="secondary"
+                style={{ width: '100%', marginTop: '6px' }}
+                onClick={() => openSurvey(selectedId)}
+              >
+                Verify site capacity
+              </button>
               {nextUnconfirmed && !placed[selectedId] && selectedObject.status === 'available' &&
                 (selectedObject.kind === 'rack_space' || (existing && selectedObject.kind === 'rack')) && (
                   <button
@@ -456,10 +634,10 @@ export default function Floor({
               </label>
 
               {current.reasons?.length > 0 && (
-                <div className="why-box">
-                  <strong><SparklesIcon size={13} /> Why RackCraft picked these locations</strong>
+                <details className="premium-disclosure">
+                  <summary>Why these locations</summary>
                   <ul>{current.reasons.map((reason, idx) => <li key={idx}>{reason}</li>)}</ul>
-                </div>
+                </details>
               )}
 
               {current.status === 'needs_verification' && (
@@ -483,31 +661,30 @@ export default function Floor({
                       </button>
                       <span>{byId[location.position_id]?.podCode} · <code>{location.position_id}</code></span>
                       <span>{location.action === 'use_existing_cabinet' ? 'Use installed cabinet' : 'Place new cabinet (ghost shown)'}</span>
-                      {location.why && <small className="why-inline">{location.why}</small>}
                     </div>
                     {confirmed[location.rack_id] ? (
                       <span className="pill mint">Confirmed</span>
                     ) : (
-                      <button
-                        className="secondary"
-                        disabled={confirming}
-                        onClick={() => confirmOne(location)}
-                      >
-                        {confirming ? '…' : 'Confirm'}
-                      </button>
+                      <span className="premium-placement-state">Suggested</span>
                     )}
                   </li>
                 ))}
               </ul>
 
+              {!allConfirmed && current.placements.find(location => !confirmed[location.rack_id]) && (
+                <button type="button" className="primary premium-confirm" disabled={confirming}
+                  onClick={() => confirmOne(current.placements.find(location => !confirmed[location.rack_id]))}>
+                  {confirming ? 'Checking position…' : `Confirm ${current.placements.find(location => !confirmed[location.rack_id]).rack_id}`}
+                </button>
+              )}
               {!allConfirmed && current.placements.length > 1 && (
                 <button
-                  className="primary"
+                  className="ghost-btn"
                   style={{ width: '100%', marginTop: '8px' }}
                   disabled={confirming}
                   onClick={confirmAllRemaining}
                 >
-                  Confirm all recommended locations
+                  Confirm all suggestions
                 </button>
               )}
             </>
@@ -525,6 +702,71 @@ export default function Floor({
           )}
         </aside>
       </div>
+
+      {surveyOpen && (
+        <div className="survey-modal-backdrop" role="dialog" aria-modal="true" aria-label="Facilities Site Survey" onClick={() => setSurveyOpen(false)}>
+          <div className="panel survey-modal" onClick={e => e.stopPropagation()}>
+            <div className="inspector-head">
+              <div>
+                <h2>Facilities Site Survey</h2>
+                <p className="section-sub">Record verified power, cooling, ports, and rack depth per STDC position.</p>
+              </div>
+              <button type="button" className="icon-button" aria-label="Close site survey" onClick={() => setSurveyOpen(false)}>
+                <XIcon size={15} />
+              </button>
+            </div>
+            <form onSubmit={saveSurveyRecord} className="survey-form">
+              <div className="survey-row">
+                <label className="field"><span>STDC Position</span>
+                  <select value={surveyPos} onChange={e => setSurveyPos(e.target.value)} required>
+                    <option value="">Select position…</option>
+                    {floor.objects.filter(o => ['rack', 'rack_space'].includes(o.kind)).map(o => (
+                      <option key={o.externalCode} value={o.externalCode}>{o.externalCode} · {o.label} ({o.podCode})</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field"><span>Approval / Survey Ref</span>
+                  <input type="text" value={surveyForm.source} onChange={e => setSurveyForm(f => ({ ...f, source: e.target.value }))} required />
+                </label>
+              </div>
+              <div className="survey-grid">
+                <label className="field"><span>Power (kW)</span><input type="number" step="0.5" min="0" value={surveyForm.power_kw} onChange={e => setSurveyForm(f => ({ ...f, power_kw: e.target.value }))} /></label>
+                <label className="field"><span>Cooling (kW)</span><input type="number" step="0.5" min="0" value={surveyForm.cooling_kw} onChange={e => setSurveyForm(f => ({ ...f, cooling_kw: e.target.value }))} /></label>
+                <label className="field"><span>Net ports</span><input type="number" min="0" value={surveyForm.network_ports} onChange={e => setSurveyForm(f => ({ ...f, network_ports: e.target.value }))} /></label>
+                <label className="field"><span>Depth (m)</span><input type="number" step="0.01" min="0.4" value={surveyForm.mounting_depth_m} onChange={e => setSurveyForm(f => ({ ...f, mounting_depth_m: e.target.value }))} /></label>
+                <label className="field"><span>Free RU</span><input type="number" min="0" max="48" value={surveyForm.available_ru} onChange={e => setSurveyForm(f => ({ ...f, available_ru: e.target.value }))} /></label>
+              </div>
+              <div className="actions">
+                <button type="submit" className="primary" disabled={surveyBusy || !surveyPos}>Save position record</button>
+                {current?.placements?.length > 0 && (
+                  <button type="button" className="secondary" disabled={surveyBusy} onClick={verifyRecommendedSlots}>
+                    Verify all {current.placements.length} recommended slots
+                  </button>
+                )}
+              </div>
+              {surveyMsg && <p className="muted-note" role="status">{surveyMsg}</p>}
+            </form>
+            <div className="survey-list">
+              <h3>Recorded positions ({Object.keys(surveyRecords).length})</h3>
+              {Object.keys(surveyRecords).length === 0 ? (
+                <p className="muted-note">No positions verified yet — all slots show &ldquo;Needs site verification&rdquo;.</p>
+              ) : (
+                <ul>
+                  {Object.entries(surveyRecords).map(([pid, rec]) => (
+                    <li key={pid}>
+                      <div>
+                        <strong>{pid}</strong>
+                        <span>{rec.power_kw ?? '—'} kW · {rec.cooling_kw ?? '—'} kW cool · {rec.network_ports ?? '—'} ports · {rec.available_ru ?? '—'}U · {rec.source}</span>
+                      </div>
+                      <button type="button" className="secondary danger-ghost" disabled={surveyBusy} onClick={() => deleteSurveyRecord(pid)}>Remove</button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

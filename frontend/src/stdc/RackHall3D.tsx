@@ -15,9 +15,14 @@ import type { ArcadeSessionState, DecorativeSceneObject, DigitalTwinObject, Room
 import { IncidentFlightCamera, IncidentTargetMarker, type IncidentTargetData } from './IncidentTarget'
 
 const EMPTY_RACK_IDS:string[]=[]
+const RECOMMENDATION_COLOR = '#aee5c4'
+const CONFIRMED_COLOR = '#5eb989'
 export const OVERVIEW_HIGH_PERFORMANCE_BUDGET: ScenePerformanceBudget = { targetFps: 60, minimumOnePercentFps: 45, maximumDrawCalls: 100, maximumInitialAssetBytes: 20 * 1024 * 1024, maximumDevicePixelRatio: 1.5 }
 
 type ViewerMode = 'overview' | 'explore'
+type RackCutawayItem = { id: string; start_u: number; u: number; category: string; watts: number; name: string }
+type RackCutawayConfig = { rackId: string; rackUnits: number; items: RackCutawayItem[] }
+
 type Props = {
   twin: RoomDigitalTwin
   mode: ViewerMode
@@ -26,6 +31,9 @@ type Props = {
   filters?: TwinFilters
   selected?: DigitalTwinObject | null
   allocation?: { selectedRackIds:string[]; eligibleRackIds:string[]; recommendedRackIds?:string[]; recommendedLabels?:Record<string,string>; confirmedLabels?:Record<string,string>; dimIneligible?:boolean; onToggle:(item:DigitalTwinObject)=>void; onAttempt?:(item:DigitalTwinObject,eligible:boolean,selected:boolean)=>void }
+  heatmapMode?: boolean
+  rackPowerMap?: Record<string, number>
+  rackConfigs?: Record<string, RackCutawayConfig>
   cameraFocusRackIds?: string[]
   cameraPresetKey?: string | number
   cameraLocked?: boolean
@@ -222,7 +230,7 @@ function Equipment({ item, selected, selectionNumber, recommended, recommendedLa
   const staggerY = (badgeIndex % 3) * 0.62
   if (item.kind === 'rack_space') {
     const ghostH = Math.max(1.85, item.heightM || 2.0)
-    const accent = selected ? '#38bdf8' : '#25f59c'
+    const accent = confirmedLabel ? CONFIRMED_COLOR : RECOMMENDATION_COLOR
     return <group position={[item.position.x, .012, item.position.z]} rotation={[0, item.rotationY, 0]} userData={{ twinItem: item }} onClick={event => { event.stopPropagation(); onSelect(item) }} onPointerOver={hoverOn} onPointerMove={hoverOn} onPointerOut={hoverOff}>
       <mesh rotation={[-Math.PI / 2, 0, 0]}><planeGeometry args={[item.widthM + (recommended || selected ? .14 : 0), item.depthM + (recommended || selected ? .14 : 0)]} /><meshBasicMaterial color={recommended || selected ? accent : '#dcefff'} transparent opacity={recommended || selected ? .92 : dimmed ? .16 : .82} toneMapped={!(recommended || selected)} /></mesh>
       {(recommended || selected) && <>
@@ -235,7 +243,7 @@ function Equipment({ item, selected, selectionNumber, recommended, recommendedLa
           <ringGeometry args={[Math.max(item.widthM, item.depthM) * .64, Math.max(item.widthM, item.depthM) * .8, 36]} />
           <meshBasicMaterial color={accent} transparent opacity={.85} depthWrite={false} toneMapped={false} />
         </mesh>
-        <SuggestedBadge label={selected ? (confirmedLabel || 'Confirmed') : (recommendedLabel || 'Suggested')} sublabel={item.externalCode} y={ghostH + .55 + staggerY} color={accent} />
+        <SuggestedBadge label={confirmedLabel || recommendedLabel || 'Selected'} sublabel={item.externalCode} y={ghostH + .55 + staggerY} color={accent} />
       </>}
       {hovered && !recommended && !selected && <RackLabel item={item} mode={mode} selectionNumber={selectionNumber}/>}
     </group>
@@ -255,7 +263,7 @@ function Equipment({ item, selected, selectionNumber, recommended, recommendedLa
     {hovered && !selected && <RackHoverHighlight item={item}/>}
     {recommended && !selected && <RecommendationPulse item={item} label={recommendedLabel} staggerY={staggerY}/>}
     {selected && <FocusPulse item={item}/>}
-    {selected && confirmedLabel && <SuggestedBadge label={confirmedLabel} sublabel={`CONFIRMED · ${item.externalCode}`} y={item.heightM / 2 + .78 + staggerY} color="#38bdf8" />}
+    {selected && confirmedLabel && <SuggestedBadge label={confirmedLabel} sublabel={`CONFIRMED · ${item.externalCode}`} y={item.heightM / 2 + .78 + staggerY} color={CONFIRMED_COLOR} />}
     {(hovered || (selected && !confirmedLabel)) && <RackLabel item={item} mode={mode} selectionNumber={selectionNumber}/>}
   </group>
 }
@@ -284,7 +292,54 @@ function RackLabel({ item, mode, selectionNumber }: { item: DigitalTwinObject; m
   </Billboard>
 }
 
-function RackFleetOverlays({ racks, filters, selected, allocation, hoveredCode, cleanFocus = false }: { racks: DigitalTwinObject[]; filters?: TwinFilters; selected?: DigitalTwinObject | null; allocation?: Props['allocation']; hoveredCode: string | null; cleanFocus?: boolean }) {
+function heatColor(kw: number): Color {
+  if (kw >= 8) return new Color('#ef4444')
+  if (kw >= 6) return new Color('#f59e0b')
+  if (kw >= 3) return new Color('#22c55e')
+  return new Color('#38bdf8')
+}
+
+const CUTAWAY_COLORS: Record<string, string> = {
+  compute: '#2dd4bf',
+  storage: '#818cf8',
+  accelerator: '#f59e0b',
+  network: '#38bdf8',
+  ups: '#f87171',
+  power: '#fb923c',
+}
+
+function RackCutawayStack({ item, config }: { item: DigitalTwinObject; config: RackCutawayConfig }) {
+  const usableH = item.heightM * 0.88
+  const rackUnits = Math.max(1, config.rackUnits || 42)
+  const unitH = usableH / rackUnits
+  const baseY = -usableH / 2
+  const frontZ = item.depthM / 2 + 0.045
+  return <group name="rack-cutaway-stack">
+    <mesh position={[0, 0, frontZ - 0.015]} scale={[item.widthM * 0.92, usableH + 0.04, 0.02]}>
+      <boxGeometry args={[1, 1, 1]} />
+      <meshBasicMaterial color="#0b1214" transparent opacity={0.92} />
+      <Edges color="#91c7a8" lineWidth={1.6} />
+    </mesh>
+    {config.items.map(part => {
+      if (!part.start_u || !part.u) return null
+      const h = Math.max(unitH * part.u * 0.86, 0.028)
+      const y = baseY + (part.start_u - 1 + part.u / 2) * unitH
+      const color = CUTAWAY_COLORS[part.category] || '#94a3b8'
+      return <group key={part.id} position={[0, y, frontZ]}>
+        <mesh scale={[item.widthM * 0.82, h, 0.022]}>
+          <boxGeometry args={[1, 1, 1]} />
+          <meshStandardMaterial color="#182226" emissive={color} emissiveIntensity={0.45} metalness={0.5} roughness={0.35} />
+        </mesh>
+        <mesh position={[item.widthM * 0.34, 0, 0.014]}>
+          <boxGeometry args={[0.028, h * 0.55, 0.01]} />
+          <meshBasicMaterial color={color} toneMapped={false} />
+        </mesh>
+      </group>
+    })}
+  </group>
+}
+
+function RackFleetOverlays({ racks, filters, selected, allocation, hoveredCode, cleanFocus = false, heatmapMode = false, rackPowerMap = {} }: { racks: DigitalTwinObject[]; filters?: TwinFilters; selected?: DigitalTwinObject | null; allocation?: Props['allocation']; hoveredCode: string | null; cleanFocus?: boolean; heatmapMode?: boolean; rackPowerMap?: Record<string, number> }) {
   const bars = useRef<InstancedMesh>(null)
   const beacons = useRef<InstancedMesh>(null)
   const dimmers = useRef<InstancedMesh>(null)
@@ -301,24 +356,31 @@ function RackFleetOverlays({ racks, filters, selected, allocation, hoveredCode, 
       const itemSelected = allocationSelected || selected?.externalCode === item.externalCode
       const highlighted = itemSelected || allocationRecommended
       const hovered = hoveredCode === item.externalCode
-      const dimmed = !matches(item, filters) || (cleanFocus && !highlighted && !hovered) || (allocation ? (allocation.dimIneligible !== false && !allocationEligible && !allocationSelected) : Boolean(selected && !itemSelected))
-      const color = allocationSelected
-        ? new Color('#38bdf8')
-        : allocationRecommended || hovered
-          ? new Color('#25f59c')
-          : cleanFocus
-            ? mutedColor
-            : (statusColors[item.status] ?? statusColors.operational)
+      const dimmed = !heatmapMode && (!matches(item, filters) || (cleanFocus && !highlighted && !hovered) || (allocation ? (allocation.dimIneligible !== false && !allocationEligible && !allocationSelected) : Boolean(selected && !itemSelected)))
+      const kw = rackPowerMap[item.externalCode] ?? (item.status === 'operational' ? 4.2 : item.status === 'reserved' ? 5.0 : 0.8)
+      const color = heatmapMode
+        ? heatColor(kw)
+        : allocationSelected
+          ? new Color('#38bdf8')
+          : allocationRecommended || hovered
+            ? new Color('#25f59c')
+            : cleanFocus
+              ? mutedColor
+              : (statusColors[item.status] ?? statusColors.operational)
       rotation.setFromAxisAngle(up, item.rotationY)
       offset.set(item.widthM * .34, 0, item.depthM / 2 + .028).applyQuaternion(rotation)
       position.set(item.position.x + offset.x, item.heightM / 2, item.position.z + offset.z)
-      scale.set(.025, item.heightM * .68, .018)
+      scale.set(heatmapMode ? .045 : .025, item.heightM * (heatmapMode ? .86 : .68), heatmapMode ? .024 : .018)
       matrix.compose(position, rotation, scale)
       bars.current!.setMatrixAt(index, matrix)
       bars.current!.setColorAt(index, color)
 
-      position.set(item.position.x, item.heightM + .04, item.position.z)
-      scale.set(cleanFocus && !highlighted && !hovered ? .001 : 1, cleanFocus && !highlighted && !hovered ? .001 : 1, cleanFocus && !highlighted && !hovered ? .001 : 1)
+      position.set(item.position.x, item.heightM + (heatmapMode ? Math.min(0.65, 0.08 + kw * 0.05) : .04), item.position.z)
+      scale.set(
+        heatmapMode ? Math.max(1.2, item.widthM * 8.5) : (cleanFocus && !highlighted && !hovered ? .001 : 1),
+        heatmapMode ? Math.max(0.8, kw * 1.4) : (cleanFocus && !highlighted && !hovered ? .001 : 1),
+        heatmapMode ? Math.max(1.2, item.depthM * 8.5) : (cleanFocus && !highlighted && !hovered ? .001 : 1),
+      )
       matrix.compose(position, rotation, scale)
       beacons.current!.setMatrixAt(index, matrix)
       beacons.current!.setColorAt(index, color)
@@ -333,16 +395,16 @@ function RackFleetOverlays({ racks, filters, selected, allocation, hoveredCode, 
       if(mesh.instanceColor)mesh.instanceColor.needsUpdate = true
       mesh.computeBoundingSphere()
     }
-  }, [allocation, cleanFocus, filters, hoveredCode, mutedColor, racks, selected, statusColors])
+  }, [allocation, cleanFocus, filters, heatmapMode, hoveredCode, mutedColor, rackPowerMap, racks, selected, statusColors])
   if (racks.length === 0) return null
-  return <group key={racks.length} name="rack-fleet-overlays">
+  return <group key={`${racks.length}-${heatmapMode ? 'heat' : 'std'}`} name="rack-fleet-overlays">
     <instancedMesh ref={bars} args={[undefined, undefined, racks.length]} renderOrder={3}><boxGeometry args={[1, 1, 1]} /><meshBasicMaterial vertexColors toneMapped={false} /></instancedMesh>
-    <instancedMesh ref={beacons} args={[undefined, undefined, racks.length]} renderOrder={3}><cylinderGeometry args={[.052, .052, .026, 12]} /><meshBasicMaterial vertexColors toneMapped={false} /></instancedMesh>
+    <instancedMesh ref={beacons} args={[undefined, undefined, racks.length]} renderOrder={heatmapMode ? 5 : 3}><cylinderGeometry args={[.052, .052, .026, 12]} /><meshBasicMaterial vertexColors toneMapped={false} transparent={heatmapMode} opacity={heatmapMode ? 0.58 : 1} depthWrite={!heatmapMode} /></instancedMesh>
     <instancedMesh ref={dimmers} args={[undefined, undefined, racks.length]} renderOrder={2}><boxGeometry args={[1, 1, 1]} /><meshBasicMaterial color={cleanFocus ? '#dde6e8' : '#dce5e8'} transparent opacity={cleanFocus ? .26 : .065} depthWrite={false} /></instancedMesh>
   </group>
 }
 
-function DetailedRackFleet({ twin, filters, selected, allocation, hoveredCode, cleanFocus = false, onSelect, onHover }: { twin: RoomDigitalTwin; filters?: TwinFilters; selected?: DigitalTwinObject | null; allocation?: Props['allocation']; hoveredCode: string | null; cleanFocus?: boolean; onSelect: (item: DigitalTwinObject) => void; onHover: (code: string, active: boolean) => void }) {
+function DetailedRackFleet({ twin, filters, selected, allocation, hoveredCode, cleanFocus = false, heatmapMode = false, rackPowerMap = {}, rackConfigs = {}, onSelect, onHover }: { twin: RoomDigitalTwin; filters?: TwinFilters; selected?: DigitalTwinObject | null; allocation?: Props['allocation']; hoveredCode: string | null; cleanFocus?: boolean; heatmapMode?: boolean; rackPowerMap?: Record<string, number>; rackConfigs?: Record<string, RackCutawayConfig>; onSelect: (item: DigitalTwinObject) => void; onHover: (code: string, active: boolean) => void }) {
   const { scene } = useGLTF('/models/server-rack.glb')
   const asset = useMemo(() => {
     scene.updateMatrixWorld(true)
@@ -395,24 +457,25 @@ function DetailedRackFleet({ twin, filters, selected, allocation, hoveredCode, c
         {recommended && !itemSelected && <RecommendationPulse item={item} label={recommendedLabel} staggerY={staggerY} />}
         {itemSelected && <FocusPulse item={item} />}
         {itemSelected && confirmedLabel && <SuggestedBadge label={confirmedLabel} sublabel={`CONFIRMED · ${item.externalCode}`} y={item.heightM / 2 + .78 + staggerY} color="#38bdf8" />}
+        {selected?.externalCode === item.externalCode && rackConfigs[item.externalCode] && <RackCutawayStack item={item} config={rackConfigs[item.externalCode]} />}
         {(hovered || (itemSelected && !confirmedLabel)) && <RackLabel item={item} mode="overview" selectionNumber={selectionNumber >= 0 ? selectionNumber + 1 : undefined} />}
       </group>
     })}</>}
-  </Merged><RackFleetOverlays racks={racks} filters={filters} selected={selected} allocation={allocation} hoveredCode={hoveredCode} cleanFocus={cleanFocus}/></>
+  </Merged><RackFleetOverlays racks={racks} filters={filters} selected={selected} allocation={allocation} hoveredCode={hoveredCode} cleanFocus={cleanFocus} heatmapMode={heatmapMode} rackPowerMap={rackPowerMap}/></>
 }
 
 function RecommendationPulse({item, label, staggerY = 0}:{item:DigitalTwinObject; label?:string; staggerY?:number}){
   return <group>
     <mesh scale={[item.widthM + .1, item.heightM + .1, item.depthM + .1]}>
       <boxGeometry args={[1, 1, 1]} />
-      <meshBasicMaterial color="#25f59c" transparent opacity={.14} depthWrite={false} toneMapped={false} />
-      <Edges color="#25f59c" lineWidth={2.8} />
+      <meshBasicMaterial color={RECOMMENDATION_COLOR} transparent opacity={.14} depthWrite={false} toneMapped={false} />
+      <Edges color={RECOMMENDATION_COLOR} lineWidth={2.8} />
     </mesh>
     <mesh position={[0, -item.heightM / 2 + .022, 0]} rotation={[-Math.PI / 2, 0, 0]}>
       <ringGeometry args={[Math.max(item.widthM, item.depthM) * .64, Math.max(item.widthM, item.depthM) * .8, 36]} />
-      <meshBasicMaterial color="#25f59c" transparent opacity={.9} depthWrite={false} toneMapped={false} />
+      <meshBasicMaterial color={RECOMMENDATION_COLOR} transparent opacity={.9} depthWrite={false} toneMapped={false} />
     </mesh>
-    <SuggestedBadge label={label || 'Suggested'} sublabel={item.externalCode} y={item.heightM / 2 + .78 + staggerY} color="#25f59c" />
+    <SuggestedBadge label={label || 'Suggested'} sublabel={item.externalCode} y={item.heightM / 2 + .78 + staggerY} color={RECOMMENDATION_COLOR} />
   </group>
 }
 
@@ -704,7 +767,7 @@ function overviewCamera(roomWidthM: number, roomDepthM: number, compact: boolean
   }
 }
 
-function OverviewCameraDirector({ twin, selected, focusItems = [], presetKey, compact, paused = false }: { twin: RoomDigitalTwin; selected?: DigitalTwinObject | null; focusItems?:DigitalTwinObject[]; presetKey?:string|number; compact: boolean; paused?: boolean }) {
+function OverviewCameraDirector({ twin, selected, focusItems = [], presetKey, compact, paused = false, reducedMotion = false, hasCutawayFocus = false }: { twin: RoomDigitalTwin; selected?: DigitalTwinObject | null; focusItems?:DigitalTwinObject[]; presetKey?:string|number; compact: boolean; paused?: boolean; reducedMotion?: boolean; hasCutawayFocus?: boolean }) {
   const { camera, controls, invalidate, size } = useThree()
   const target = useRef(new Vector3(0, 0, 0))
   const {roomWidthM, roomDepthM, wallHeightM}=twin.calibration
@@ -740,14 +803,19 @@ function OverviewCameraDirector({ twin, selected, focusItems = [], presetKey, co
     target.current.set(centerX,.4,centerZ)
     const direction=defaultView.position.clone().sub(defaultView.target).normalize()
     goal.current.copy(target.current).add(direction.multiplyScalar(Math.max(18,Math.max(roomWidthM,roomDepthM)*1.2)))
-    goalZoom.current=MathUtils.clamp(Math.max(defaultView.zoom*1.16,145/(span+3.2)),defaultView.zoom,50)
+    goalZoom.current=MathUtils.clamp(
+      hasCutawayFocus ? Math.max(defaultView.zoom * 1.9, 44) : Math.max(defaultView.zoom*1.16,145/(span+3.2)),
+      defaultView.zoom,
+      hasCutawayFocus ? 62 : 50,
+    )
     transitionRemaining.current = .85
-  }, [defaultView,focusKey,presetKey,roomDepthM,roomWidthM])
+  }, [defaultView,focusKey,hasCutawayFocus,presetKey,roomDepthM,roomWidthM])
   useFrame((_, delta) => {
     if (paused || transitionRemaining.current <= 0) return
     const elapsed = Math.min(delta, .05)
     transitionRemaining.current -= elapsed
-    const strength = transitionRemaining.current <= 0 ? 1 : 1 - Math.exp(-elapsed * 5.5)
+    const strength = reducedMotion || transitionRemaining.current <= 0 ? 1 : 1 - Math.exp(-elapsed * 5.5)
+    if (reducedMotion) transitionRemaining.current = 0
     camera.position.lerp(goal.current, strength)
     if('zoom' in camera){camera.zoom=MathUtils.lerp(camera.zoom,goalZoom.current,strength);camera.updateProjectionMatrix()}
     const orbit = controls as { target?: Vector3; update?: () => void } | undefined
@@ -875,7 +943,7 @@ function ScenePerformanceProbe({ onSample }: { onSample: (sample: ScenePerforman
   return null
 }
 
-function Room({ twin, mode, quality, filters, selected, allocation, hoveredCode, visualMode, cleanFocus = false, onSelect, onHover, onClearHover }: { twin: RoomDigitalTwin; mode: ViewerMode; quality: SceneQuality; filters?: TwinFilters; selected?: DigitalTwinObject | null; allocation?:Props['allocation']; hoveredCode: string | null; visualMode: TwinVisualMode; cleanFocus?: boolean; onSelect: (item: DigitalTwinObject) => void; onHover: (code: string, active: boolean) => void; onClearHover: () => void }) {
+function Room({ twin, mode, quality, filters, selected, allocation, hoveredCode, visualMode, cleanFocus = false, heatmapMode = false, rackPowerMap = {}, rackConfigs = {}, onSelect, onHover, onClearHover }: { twin: RoomDigitalTwin; mode: ViewerMode; quality: SceneQuality; filters?: TwinFilters; selected?: DigitalTwinObject | null; allocation?:Props['allocation']; hoveredCode: string | null; visualMode: TwinVisualMode; cleanFocus?: boolean; heatmapMode?: boolean; rackPowerMap?: Record<string, number>; rackConfigs?: Record<string, RackCutawayConfig>; onSelect: (item: DigitalTwinObject) => void; onHover: (code: string, active: boolean) => void; onClearHover: () => void }) {
   const c = twin.calibration, w = c.roomWidthM, d = c.roomDepthM, h = c.wallHeightM, door = c.doorWidthM, doorX = c.entranceX
   const lowerLeftLength = doorX + w / 2 - door / 2, lowerRightLength = w / 2 - doorX - door / 2
   const holographic = visualMode === 'holographic', selectedCustomer = filters?.customer && filters.customer !== 'all' ? filters.customer : null
@@ -899,7 +967,7 @@ function Room({ twin, mode, quality, filters, selected, allocation, hoveredCode,
     {mode === 'overview' && !holographic && <OverviewDecor twin={twin} quality={quality} cleanFocus={cleanFocus} />}
     {twin.pods.map(pod => { const podObjects = [...pod.rows.upper, ...pod.rows.lower], z = podObjects.reduce((sum, item) => sum + item.position.z, 0) / podObjects.length; return <group key={pod.code}><Text rotation={[-Math.PI / 2, 0, 0]} position={[-w / 2 + .72, .025, z]} fontSize={.34} color={holographic ? '#55ffb1' : '#08151e'} anchorX="center" anchorY="middle">{pod.code}</Text>{holographic && <mesh position={[0,.022,z]} scale={[w - c.perimeterM * 2, .02, c.centralAisleM + 2.4]}><boxGeometry args={[1,1,1]}/><meshBasicMaterial color="#17d783" transparent opacity={.07}/></mesh>}</group> })}
     {(detailedRackFleet?twin.objects.filter(item=>item.kind!=='rack'):twin.objects).map(renderObject)}
-    {detailedRackFleet&&<ModelErrorBoundary fallback={<>{racks.map(renderObject)}</>}><Suspense fallback={<>{racks.map(renderObject)}</>}><DetailedRackFleet twin={twin} filters={filters} selected={selected} allocation={allocation} hoveredCode={hoveredCode} cleanFocus={cleanFocus} onSelect={onSelect} onHover={onHover}/></Suspense></ModelErrorBoundary>}
+    {detailedRackFleet&&<ModelErrorBoundary fallback={<>{racks.map(renderObject)}</>}><Suspense fallback={<>{racks.map(renderObject)}</>}><DetailedRackFleet twin={twin} filters={filters} selected={selected} allocation={allocation} hoveredCode={hoveredCode} cleanFocus={cleanFocus} heatmapMode={heatmapMode} rackPowerMap={rackPowerMap} rackConfigs={rackConfigs} onSelect={onSelect} onHover={onHover}/></Suspense></ModelErrorBoundary>}
     {holographic && <HoloScan width={w} depth={d}/>} {selectedCustomer && <CustomerBeams items={customerItems} height={h}/>}
     {mode === 'explore' && <group position={[-w / 2 + .12, 1.12, -d * .22]} rotation={[0, Math.PI / 2, 0]} userData={{ arcadeButton: true }}>
       <mesh castShadow><cylinderGeometry args={[.12, .12, .07, 24]} /><meshStandardMaterial color="#680000" metalness={.65} roughness={.24} emissive="#d00000" emissiveIntensity={2.4} toneMapped={false} /></mesh>
@@ -984,7 +1052,7 @@ function ExploreController({ twin, arcadeActive, arcadePaused, mouseSensitivity,
   return <PointerLockControls selector="#enter-explore" pointerSpeed={mouseSensitivity} />
 }
 
-export function RackHall3D({ twin, mode, quality = 'balanced', visualMode = 'standard', filters, selected, allocation, cameraFocusRackIds=EMPTY_RACK_IDS, cameraPresetKey, cameraLocked = false, cameraPaused = false, cleanFocus = false, onGraphicsUnavailable, arcadeActive = false, arcadePaused = false, mouseSensitivity = 1, exploreFov = 67, headBob = true, arcadeMuted = true, reducedArcadeEffects = true, arcadeDifficulty = 'standard', arcadeMasterVolume = .72, arcadeEffectsVolume = .72, incidentData = null, onIncidentArrive, onSelect, onFocus, onArcadeButton, onArcadeStats }: Props) {
+export function RackHall3D({ twin, mode, quality = 'balanced', visualMode = 'standard', filters, selected, allocation, heatmapMode = false, rackPowerMap = {}, rackConfigs = {}, cameraFocusRackIds=EMPTY_RACK_IDS, cameraPresetKey, cameraLocked = false, cameraPaused = false, cleanFocus = false, onGraphicsUnavailable, arcadeActive = false, arcadePaused = false, mouseSensitivity = 1, exploreFov = 67, headBob = true, arcadeMuted = true, reducedArcadeEffects = true, arcadeDifficulty = 'standard', arcadeMasterVolume = .72, arcadeEffectsVolume = .72, incidentData = null, onIncidentArrive, onSelect, onFocus, onArcadeButton, onArcadeStats }: Props) {
   const sceneTwin = useMemo(() => createPremiumTwin(twin), [twin])
   const sceneSelected=selected?sceneTwin.objects.find(item=>item.id===selected.id)??null:null
   const incidentRack=incidentData?sceneTwin.objects.find(item=>item.id===incidentData.rack.id):undefined
@@ -1007,6 +1075,7 @@ export function RackHall3D({ twin, mode, quality = 'balanced', visualMode = 'sta
   const effectiveQuality: SceneQuality = safeGraphics ? 'performance' : mode === 'overview' ? sceneProfile.effectiveQuality : quality
   const dpr: [number, number] = effectiveQuality === 'performance' || incidentData ? [1, 1.1] : effectiveQuality === 'high' ? [1, 1.5] : [1, 1.25]
   const reducedMotion = typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  const sceneBackdrop = arcadeActive ? '#070708' : visualMode === 'holographic' ? '#020b18' : mode === 'explore' ? '#111b21' : '#292b2d'
   const handleContextLost = useCallback(() => { setSafeGraphics(true); setContextLost(true) }, [])
   const handleContextRestored = useCallback(() => {
     setContextLost(false)
@@ -1027,17 +1096,17 @@ export function RackHall3D({ twin, mode, quality = 'balanced', visualMode = 'sta
       {mode === 'overview' && visualMode === 'standard' && effectiveQuality === 'high' && !incidentData && <StaticShadowMap revision={`${sceneTwin.id}:${effectiveQuality}:${rendererGeneration}`}/>}
       {mode === 'overview' && !incidentData && <OrthographicCamera makeDefault position={overviewView.position.toArray()} zoom={overviewView.zoom} near={.1} far={180}/>}
       {mode === 'overview' && incidentData && <PerspectiveCamera makeDefault position={[0, 4, sceneTwin.calibration.roomDepthM * .4]} fov={56} near={.08} far={140}/>}
-      <color attach="background" args={[arcadeActive ? '#070708' : visualMode === 'holographic' ? '#020b18' : mode === 'explore' ? '#111b21' : '#e9eff1']} /><fog attach="fog" args={[arcadeActive ? '#090607' : visualMode === 'holographic' ? '#020b18' : mode === 'explore' ? '#111b21' : '#e9eff1', mode === 'overview' && visualMode === 'standard' ? 95 : 28, mode === 'overview' && visualMode === 'standard' ? 190 : 78]} />
+      <color attach="background" args={[sceneBackdrop]} /><fog attach="fog" args={[sceneBackdrop, mode === 'overview' && visualMode === 'standard' ? 95 : 28, mode === 'overview' && visualMode === 'standard' ? 190 : 78]} />
       <ambientLight intensity={arcadeActive ? .18 : visualMode === 'holographic' ? .62 : mode === 'explore' ? .5 : .34} /><hemisphereLight args={[visualMode === 'holographic' ? '#22ddad' : '#e8f2f5', '#46504f', arcadeActive ? .22 : visualMode === 'holographic' ? .88 : mode === 'explore' ? .65 : .56]} /><directionalLight position={[10, 18, 12]} intensity={arcadeActive ? .4 : visualMode === 'holographic' ? 1.15 : mode === 'overview' ? 1.45 : 2} color={visualMode === 'holographic' ? '#75ffe4' : '#fffaf0'} castShadow={effectiveQuality === 'high'} shadow-mapSize={[2048, 2048]} shadow-bias={-.00018} />
       {mode === 'overview' && visualMode === 'standard' && <directionalLight position={[-12, 9, -7]} intensity={.32} color="#bfe3ee" />}
       {arcadeActive && <><pointLight position={[0, 2.8, 0]} color="#7a0000" intensity={reducedArcadeEffects ? 2.8 : 5} distance={22} /><pointLight position={[sceneTwin.calibration.entranceX, 2.3, sceneTwin.calibration.entranceZ - 2]} color="#004c37" intensity={reducedArcadeEffects ? 2.2 : 4} distance={12} /></>}
-      <Room twin={sceneTwin} mode={mode} quality={effectiveQuality} filters={filters} selected={selected} allocation={allocation} hoveredCode={hoveredCode} visualMode={visualMode} cleanFocus={cleanFocus} onSelect={onSelect} onHover={handleHover} onClearHover={() => setHoveredCode(null)} />
+      <Room twin={sceneTwin} mode={mode} quality={effectiveQuality} filters={filters} selected={selected} allocation={allocation} hoveredCode={hoveredCode} visualMode={visualMode} cleanFocus={cleanFocus} heatmapMode={heatmapMode} rackPowerMap={rackPowerMap} rackConfigs={rackConfigs} onSelect={onSelect} onHover={handleHover} onClearHover={() => setHoveredCode(null)} />
       {sceneIncident && <IncidentTargetMarker incident={sceneIncident} />}
       {effectiveQuality === 'high' && !incidentData && <ContactShadows position={[0, .015, 0]} opacity={mode === 'explore' ? .42 : .28} scale={Math.max(sceneTwin.calibration.roomWidthM, sceneTwin.calibration.roomDepthM)} blur={2.4} far={4} frames={1} />}
       {sceneIncident ? (
         <IncidentFlightCamera incident={sceneIncident} reducedMotion={reducedMotion} onArrive={onIncidentArrive} />
       ) : mode === 'overview' ? (
-        <><OrbitControls makeDefault enabled={!cameraLocked} target={overviewView.target.toArray()} minPolarAngle={.62} maxPolarAngle={1.3} minZoom={4} maxZoom={65} enableDamping={!cameraLocked} dampingFactor={.08} /><OverviewCameraDirector twin={sceneTwin} compact={compactOverview} selected={sceneSelected} focusItems={cameraFocusItems} presetKey={cameraPresetKey} paused={cameraPaused}/>{!cameraLocked && <OverviewKeyboardPan/>}</>
+        <><OrbitControls makeDefault enabled={!cameraLocked} target={overviewView.target.toArray()} minPolarAngle={.62} maxPolarAngle={1.3} minZoom={4} maxZoom={65} enableDamping={!cameraLocked && !reducedMotion} dampingFactor={.08} /><OverviewCameraDirector twin={sceneTwin} compact={compactOverview} selected={sceneSelected} focusItems={cameraFocusItems} presetKey={cameraPresetKey} paused={cameraPaused} reducedMotion={reducedMotion} hasCutawayFocus={Boolean(sceneSelected && rackConfigs[sceneSelected.externalCode])}/>{!cameraLocked && <OverviewKeyboardPan/>}</>
       ) : (
         <ExploreController twin={sceneTwin} arcadeActive={arcadeActive} arcadePaused={arcadePaused} mouseSensitivity={mouseSensitivity} headBob={headBob} onFocus={onFocus} onSelect={onSelect} onArcadeButton={onArcadeButton} />
       )}

@@ -59,6 +59,7 @@ class PlacementRequest(BaseModel):
     racks: list[RackDemand] = Field(min_length=1)
     confirmed_positions: dict[str, str] = Field(default_factory=dict)
     allow_existing_cabinets: bool = True
+    exclude_project_id: str | None = None
 
 
 class ConfirmationRequest(PlacementRequest):
@@ -92,16 +93,58 @@ def read_floor() -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def apply_allocations(floor: dict, allocations: dict[str, dict]) -> dict:
+    """Return a copy of the floor with cross-project reserved slots marked unavailable."""
+    if not allocations:
+        return floor
+    import copy
+    updated = copy.deepcopy(floor)
+    for obj in updated.get("objects", []):
+        alloc = allocations.get(obj["externalCode"])
+        if alloc:
+            obj["status"] = "reserved"
+            obj["allocatedBy"] = alloc["owner_title"]
+            obj["allocatedKind"] = alloc["owner_kind"]
+    return updated
+
+
 def read_site_evidence(floor: dict) -> SiteEvidence | None:
-    configured = os.environ.get("RACKCRAFT_SITE_EVIDENCE")
-    if not configured:
-        return None
-    evidence = SiteEvidence.model_validate_json(Path(configured).read_text(encoding="utf-8-sig"))
+    from . import projects
+
     known = {item["externalCode"] for item in floor["objects"]
              if item["kind"] in {"rack", "rack_space"}}
-    if not evidence.positions.keys() <= known:
-        raise ValueError("The site evidence file references positions outside the STDC layout.")
-    return evidence
+    merged: dict[str, UtilityEvidence] = {}
+    sources: list[str] = []
+
+    try:
+        db_records = projects.all_site_evidence()
+        if db_records:
+            for pos_id, rec in db_records.items():
+                if pos_id in known:
+                    merged[pos_id] = UtilityEvidence(
+                        power_kw=rec.get("power_kw"),
+                        cooling_kw=rec.get("cooling_kw"),
+                        network_ports=rec.get("network_ports"),
+                        mounting_depth_m=rec.get("mounting_depth_m"),
+                        available_ru=rec.get("available_ru"),
+                    )
+                    if rec.get("source") and rec["source"] not in sources:
+                        sources.append(rec["source"])
+    except Exception:
+        pass
+
+    configured = os.environ.get("RACKCRAFT_SITE_EVIDENCE")
+    if configured:
+        evidence = SiteEvidence.model_validate_json(Path(configured).read_text(encoding="utf-8-sig"))
+        if not evidence.positions.keys() <= known:
+            raise ValueError("The site evidence file references positions outside the STDC layout.")
+        merged.update(evidence.positions)
+        if evidence.source not in sources:
+            sources.insert(0, evidence.source)
+
+    if not merged:
+        return None
+    return SiteEvidence(source=", ".join(sources) if sources else "STDC Site Survey", positions=merged)
 
 
 def eligible_positions(objects: list[dict], demand: RackDemand,

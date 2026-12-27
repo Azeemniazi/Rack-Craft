@@ -17,7 +17,6 @@ import {
   SaveIcon,
   ServerIcon,
   ShieldIcon,
-  SparklesIcon,
   StorageIcon,
   UndoIcon,
 } from './Icons';
@@ -121,7 +120,7 @@ function FloorHighlightPanel({
     <div className="panel floor-canvas intake-floor">
       <div className="hall-toolbar">
         <strong className="intake-hall-title">
-          <MapPinIcon size={15} /> STDC First Floor — {Object.keys(placed).length ? 'Confirmed & Suggested' : 'AI Suggested Placement'}
+          <MapPinIcon size={15} /> STDC First Floor — {Object.keys(placed).length ? 'Confirmed & Suggested' : Object.keys(suggestions).length ? 'Suggested Slots' : 'Live Hall Overview'}
         </strong>
         <div className="actions" style={{ marginLeft: 'auto' }}>
           <div className="segment">
@@ -135,7 +134,7 @@ function FloorHighlightPanel({
           )}
           {allTargets.length > 0 && view === '3d' && (
             <button type="button" className="secondary focus-ai-btn" onClick={() => { setSelectedId(null); setFocusKey(v => v + 1); }}>
-              <SparklesIcon size={13} /> Focus slots
+              <MapPinIcon size={13} /> Focus slots
             </button>
           )}
           <button type="button" className="secondary" onClick={() => { setSelectedId(null); setFocusKey(0); setResetKey(v => v + 1); }}>
@@ -203,7 +202,7 @@ function FloorHighlightPanel({
   );
 }
 
-export default function CustomerRequest({ floor, engines, onLaunchDesignFlow, restoredReservation, onClearRestored }) {
+export default function CustomerRequest({ floor, engines, onLaunchDesignFlow, onRefreshFloor, restoredReservation, onClearRestored }) {
   const [requestText, setRequestText] = useState(EXAMPLE_REQUESTS[0].text);
   const [siteCapKw, setSiteCapKw] = useState(7);
   const [preferredPod, setPreferredPod] = useState('all');
@@ -421,6 +420,7 @@ export default function CustomerRequest({ floor, engines, onLaunchDesignFlow, re
           };
       const created = await read('/colocation/reservations', payload);
       setSavedReservation({ id: created.id, title: created.title });
+      onRefreshFloor?.();
     } catch (err) {
       setSaveError(err.message);
     } finally {
@@ -466,99 +466,128 @@ export default function CustomerRequest({ floor, engines, onLaunchDesignFlow, re
     turnkey_hardware: { label: 'Turnkey Hardware + Hosting', pill: 'slate' },
   };
 
+  const hallObjects = floor?.objects?.filter(o => ['rack', 'rack_space'].includes(o.kind)) || [];
+  const availCount = hallObjects.filter(o => o.status === 'available').length;
+  const opCount = hallObjects.filter(o => o.status === 'operational').length;
+  const resCount = hallObjects.filter(o => o.status === 'reserved').length;
+
   return (
     <section className="intake-workspace fade-in">
-      <div className="page-heading">
-        <span className="eyebrow">AI Presales Intake · Colocation &amp; Power Advisor</span>
-        <h1>Customer Request</h1>
-        <p>
-          For customers who bring their own gear: state total power (e.g., <strong>20 kW</strong>), rack count, or partial
-          rack units (e.g., <strong>12U</strong>). Lock and confirm your STDC floor locations, save, and export a
-          <strong> Colocation Reservation</strong> right here — no hardware sizing required.
-        </p>
-      </div>
+      <div className="intake-split">
+        <div className="panel intake-rail">
+          <div className="intake-rail-head">
+            <span className="eyebrow">STDC Main POD Hall</span>
+            <h1>Colocation &amp; Power</h1>
+            <p>Size power splits, full cabinets, or partial rack units and lock exact floor positions.</p>
+          </div>
 
-      <div className="step-guide-strip">
-        <strong>How to use:</strong> Pick an example chip or describe the customer's need → select a recommended plan or shared rack → click <em>Confirm</em> to lock the slots (turns blue on the 3D floor) → <em>Save &amp; Export</em> your Colocation Reservation. Hardware sizing is strictly optional.
-      </div>
+          <div className="intake-chip-row">
+            {EXAMPLE_REQUESTS.map(ex => (
+              <button
+                key={ex.label}
+                type="button"
+                className="brief-chip"
+                disabled={loading}
+                onClick={() => {
+                  setRequestText(ex.text);
+                  analyze(ex.text);
+                }}
+              >
+                {ex.label}
+              </button>
+            ))}
+          </div>
 
-      {/* Intake Card */}
-      <div className="panel intake-card">
-        <div className="ai-brief-chips" style={{ marginBottom: '10px' }}>
-          {EXAMPLE_REQUESTS.map(ex => (
-            <button
-              key={ex.label}
-              type="button"
-              className="brief-chip"
+          <label className="field">
+            <span>Customer requirement</span>
+            <textarea
+              className="intake-textarea"
+              rows={4}
+              aria-label="Customer requirement description"
+              placeholder="e.g., 20 kW total power split across racks under 7 kW/rack with dual A/B feeds..."
+              value={requestText}
               disabled={loading}
-              onClick={() => {
-                setRequestText(ex.text);
-                analyze(ex.text);
-              }}
-            >
-              <SparklesIcon size={12} /> {ex.label}
-            </button>
-          ))}
-        </div>
-
-        <textarea
-          className="intake-textarea"
-          rows={3}
-          aria-label="Customer requirement description"
-          placeholder="Example: Customer wants 20 kW total power split across racks under our 7 kW/rack limit with dual A/B power..."
-          value={requestText}
-          disabled={loading}
-          onChange={e => setRequestText(e.target.value)}
-        />
-
-        <div className="intake-controls">
-          <label className="field">
-            <span>Max power / rack</span>
-            <span className="input-wrap">
-              <input
-                type="number"
-                min={1}
-                max={40}
-                step={0.5}
-                value={siteCapKw}
-                onChange={e => setSiteCapKw(e.target.value === '' ? '' : Number(e.target.value))}
-              />
-              <span className="suffix">kW</span>
-            </span>
+              onChange={e => setRequestText(e.target.value)}
+            />
           </label>
-          <label className="field">
-            <span>Preferred POD</span>
-            <select value={preferredPod} onChange={e => setPreferredPod(e.target.value)}>
-              <option value="all">All STDC PODs</option>
-              <option value="POD-01">POD-01</option>
-              <option value="POD-02">POD-02</option>
-              <option value="POD-03">POD-03</option>
-              <option value="POD-04">POD-04</option>
-            </select>
-          </label>
-          <label className="check intake-check">
+
+          <div className="intake-param-grid">
+            <label className="field">
+              <span>Max power / rack</span>
+              <span className="input-wrap">
+                <input
+                  type="number"
+                  min={1}
+                  max={40}
+                  step={0.5}
+                  value={siteCapKw}
+                  onChange={e => setSiteCapKw(e.target.value === '' ? '' : Number(e.target.value))}
+                />
+                <span className="suffix">kW</span>
+              </span>
+            </label>
+            <label className="field">
+              <span>Preferred POD</span>
+              <select value={preferredPod} onChange={e => setPreferredPod(e.target.value)}>
+                <option value="all">All STDC PODs</option>
+                <option value="POD-01">POD-01</option>
+                <option value="POD-02">POD-02</option>
+                <option value="POD-03">POD-03</option>
+                <option value="POD-04">POD-04</option>
+              </select>
+            </label>
+          </div>
+
+          <label className="check">
             <input type="checkbox" checked={allowShared} onChange={e => setAllowShared(e.target.checked)} />
             Allow shared partial-U racks
           </label>
-          <button
-            type="button"
-            className="primary intake-submit"
-            disabled={loading || requestText.trim().length < 5}
-            onClick={() => analyze()}
-          >
-            <SparklesIcon size={16} />
-            {loading ? 'Analyzing request…' : 'Analyze Request with AI'}
-          </button>
+
+          <div className="intake-action-row">
+            <button
+              type="button"
+              className="primary intake-submit"
+              disabled={loading || requestText.trim().length < 5}
+              onClick={() => analyze()}
+            >
+              {loading ? 'Analyzing…' : <>Analyze request <ArrowRightIcon size={15} /></>}
+            </button>
+            {engines && (
+              <span className="mono intake-engine-meta">
+                {engines.model_available ? `${engines.provider} · ${engines.model}` : 'local parser'}
+              </span>
+            )}
+          </div>
+          {error && <div className="error-banner" role="alert" style={{ margin: 0 }}><span>{error}</span></div>}
         </div>
 
-        {engines && (
-          <small className="muted-note" style={{ display: 'block', marginTop: '8px' }}>
-            Engine: {engines.model_available ? `${engines.provider} / ${engines.model}` : 'Deterministic regex parser'}
-          </small>
-        )}
+        <div className="intake-canvas">
+          {floor && (
+            <div className="hall-kpi-strip">
+              <div><span>Total Positions</span><strong>{hallObjects.length}</strong></div>
+              <div><span>Available</span><strong className="text-mint">{availCount}</strong></div>
+              <div><span>Operational</span><strong>{opCount}</strong></div>
+              <div><span>Reserved</span><strong className="text-amber">{resCount}</strong></div>
+              <div><span>Hall Dimensions</span><strong className="mono">{floor.calibration.roomWidthM} × {floor.calibration.roomDepthM} m</strong></div>
+            </div>
+          )}
+          <FloorHighlightPanel
+            floor={floor}
+            suggestions={suggestions}
+            placed={placed}
+            view={floorView}
+            setView={setFloorView}
+            cleanFocus={result ? cleanFocus : false}
+            setCleanFocus={setCleanFocus}
+            selectedId={selectedFloorId}
+            setSelectedId={setSelectedFloorId}
+            focusKey={focusKey}
+            setFocusKey={setFocusKey}
+            resetKey={resetKey}
+            setResetKey={setResetKey}
+          />
+        </div>
       </div>
-
-      {error && <div className="error-banner" role="alert"><span>{error}</span></div>}
 
       {/* Results */}
       {result && (
@@ -661,22 +690,7 @@ export default function CustomerRequest({ floor, engines, onLaunchDesignFlow, re
               </div>
 
               {activePlan && (
-                <div className="intake-spatial-grid">
-                  <FloorHighlightPanel
-                    floor={floor}
-                    suggestions={suggestions}
-                    placed={placed}
-                    view={floorView}
-                    setView={setFloorView}
-                    cleanFocus={cleanFocus}
-                    setCleanFocus={setCleanFocus}
-                    selectedId={selectedFloorId}
-                    setSelectedId={setSelectedFloorId}
-                    focusKey={focusKey}
-                    setFocusKey={setFocusKey}
-                    resetKey={resetKey}
-                    setResetKey={setResetKey}
-                  />
+                <div className="intake-spatial-grid single-panel">
                   <aside className="panel">
                     <div className="inspector-head">
                       <h3><ServerIcon size={15} /> {activePlan.label}</h3>
@@ -687,7 +701,7 @@ export default function CustomerRequest({ floor, engines, onLaunchDesignFlow, re
 
                     {activePlan.placement_reasons?.length > 0 && (
                       <div className="why-box">
-                        <strong><SparklesIcon size={13} /> Why these locations?</strong>
+                        <strong><MapPinIcon size={13} /> Why these locations</strong>
                         <ul>{activePlan.placement_reasons.map((r, i) => <li key={i}>{r}</li>)}</ul>
                       </div>
                     )}
@@ -900,22 +914,6 @@ export default function CustomerRequest({ floor, engines, onLaunchDesignFlow, re
                 </aside>
 
                 <SharedRackSliceElevation rec={activeRu} isLocked={Boolean(confirmedRu && activeRu && confirmedRu.position_id === activeRu.position_id)} />
-
-                <FloorHighlightPanel
-                  floor={floor}
-                  suggestions={suggestions}
-                  placed={placed}
-                  view={floorView}
-                  setView={setFloorView}
-                  cleanFocus={cleanFocus}
-                  setCleanFocus={setCleanFocus}
-                  selectedId={selectedFloorId}
-                  setSelectedId={setSelectedFloorId}
-                  focusKey={focusKey}
-                  setFocusKey={setFocusKey}
-                  resetKey={resetKey}
-                  setResetKey={setResetKey}
-                />
               </div>
             ) : (
               <div className="panel empty-state">
@@ -940,7 +938,7 @@ export default function CustomerRequest({ floor, engines, onLaunchDesignFlow, re
                   className="primary"
                   onClick={() => onLaunchDesignFlow(result.turnkey_requirements)}
                 >
-                  <SparklesIcon size={15} /> Launch in Design Flow <ArrowRightIcon size={15} />
+                  Launch in Design Flow <ArrowRightIcon size={15} />
                 </button>
               </div>
               <div className="bom-metrics-strip" style={{ marginTop: '14px', marginBottom: 0 }}>

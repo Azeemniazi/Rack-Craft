@@ -245,3 +245,16 @@ export const SearchIcon = p => (
     <line x1="21" y1="21" x2="16.65" y2="16.65" />
   </Svg>
 );
+
+export const MessageSquareIcon = p => (
+  <Svg {...p}>
+    <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+  </Svg>
+);
+
+export const SendIcon = p => (
+  <Svg {...p}>
+    <line x1="22" y1="2" x2="11" y2="13" />
+    <polygon points="22 2 15 22 11 13 2 9 22 2" />
+  </Svg>
+);

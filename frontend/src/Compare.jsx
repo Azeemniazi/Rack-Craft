@@ -1,222 +1,117 @@
-import React from 'react';
-import { Chassis, formatMoney } from './RackStudio';
-import { getRoleInfo } from './equipmentInfo';
-import {
-  AlertTriangleIcon,
-  ArrowRightIcon,
-  BoltIcon,
-  CheckCircleIcon,
-  CpuIcon,
-  DollarIcon,
-  MemoryIcon,
-  ServerIcon,
-  ShieldIcon,
-  SparklesIcon,
-  StorageIcon,
-} from './Icons';
+import React, { useState } from 'react';
+import { formatMoney } from './RackStudio';
+import { StudioElevation } from './StudioArtwork';
+import { ArrowRightIcon, CheckIcon } from './Icons';
 
-function RackPreviewElevation({ rack, catalog }) {
-  const items = (rack?.items || [])
-    .filter(item => item.start_u !== null && catalog[item.sku])
-    .sort((a, b) => b.start_u - a.start_u)
-    .slice(0, 10);
+export default function Compare({ results, requirements, catalog, onSelect, onAdjustBudget }) {
+  const [selected, setSelected] = useState('Balanced');
+  const [showReference, setShowReference] = useState(false);
+  const options = showReference && results.baseline
+    ? [...results.options, results.baseline]
+    : results.options;
+  const active = options.find(option => option.name === selected)
+    ?? options.find(option => option.valid) ?? options[0];
+  if (!active) return null;
 
-  return (
-    <div className="compare-rack-visual" aria-hidden="true">
-      <div className="compare-rack-rail">
-        <div className="compare-rack-cap">RACKCRAFT</div>
-        <div className="compare-rack-bay">
-          {items.map(item => {
-            const spec = catalog[item.sku];
-            return (
-              <div
-                key={item.id}
-                className="compare-chassis-row"
-                style={{ height: spec.u >= 3 ? '24px' : spec.u === 2 ? '19px' : '14px' }}
-              >
-                <Chassis spec={spec} compact />
-              </div>
-            );
-          })}
-          {!items.length && <div className="compare-empty-bay">Empty</div>}
-        </div>
-      </div>
-    </div>
-  );
-}
+  const budgetUsd = Number(requirements?.budget_usd || 0);
+  const guidance = results.budget_guidance;
+  const formatBudgetDelta = cost => {
+    if (!budgetUsd) return null;
+    const delta = Math.round(cost - budgetUsd);
+    if (delta > 0) {
+      return <small className="budget-delta-over">{formatMoney(delta)} over</small>;
+    }
+    return <small className="budget-delta-ok">{formatMoney(Math.abs(delta))} under</small>;
+  };
 
-function tradeoffNote(name, valid, issues) {
-  if (!valid && issues?.length) return issues[0].message;
-  if (name === 'Lowest cost') return 'Tighter capacity margin, lower upfront spend.';
-  if (name === 'Balanced') return 'Recommended balance of N+1 headroom, power, and cost.';
-  if (name === 'Most headroom') return 'Higher cost & power draw with maximum expansion room.';
-  return 'Deterministic baseline sizing reference.';
-}
-
-export default function Compare({ results, requirements, catalog, onSelect }) {
-  const options = results.baseline ? [...results.options, results.baseline] : results.options;
-  const isAi = results.provider && results.provider !== 'rule-based';
+  const rows = [
+    ['Estimated cost', option => (
+      <span className="compare-cost-cell">
+        <span>{formatMoney(option.report.totals.cost)}</span>
+        {formatBudgetDelta(option.report.totals.cost)}
+      </span>
+    )],
+    ['Equipment load', option => ((option.report.totals.watts || 0) / 1000).toFixed(2) + ' kW'],
+    ['Compute', option => option.report.totals.cpu.toLocaleString() + ' vCPU'],
+    ['Memory', option => option.report.totals.ram_gb.toLocaleString() + ' GB'],
+    ['Raw storage', option => Number(option.report.totals.storage_tb.toFixed(2)).toLocaleString() + ' TB'],
+    ['Host loss check', option => !requirements?.n_plus_one
+      ? 'Not requested'
+      : option.report.issues.some(issue => issue.code === 'n_plus_one')
+        ? <span className="premium-warning">Needs review</span>
+        : <span className="premium-pass"><CheckIcon size={15} /> Pass</span>],
+    ['Design checks', option => option.valid
+      ? <span className="premium-pass"><CheckIcon size={15} /> Pass</span>
+      : <span className="premium-warning">Draft · {option.report.issues.length} checks</span>],
+  ];
+  const physical = active.report.issues.some(issue => issue.physical);
 
   return (
-    <section className="fade-in">
-      <div className="compare-shell">
-        <aside className="panel compare-recap">
-          <div className="recap-head">
-            <span className="eyebrow">Active brief</span>
-            <h2>{requirements?.project || 'Rack design'}</h2>
-            <div className="engine-tag">
-              <SparklesIcon size={13} />
-              <span>{isAi ? `${results.provider} · ${results.model}` : 'Rule-based sizing'}</span>
-            </div>
+    <section className="premium-comparison">
+      <div className="page-heading"><h1>Compare rack designs</h1></div>
+      {results.warning && <p className="premium-notice" role="status">{results.warning}</p>}
+      {guidance && !guidance.feasible && (
+        <div className="budget-banner" role="alert">
+          <div className="budget-banner-text">
+            <strong>{guidance.min_feasible_cost ? 'Budget below minimum feasible hardware cost' : 'Design constraints blocked'}</strong>
+            <p>{guidance.message}</p>
           </div>
-
-          <div className="recap-list">
-            <div><span><CpuIcon size={15} /> Compute</span><strong>{results.demand.cpu.toLocaleString()} vCPU</strong></div>
-            <div><span><MemoryIcon size={15} /> Memory</span><strong>{results.demand.ram_gb.toLocaleString()} GB</strong></div>
-            <div><span><StorageIcon size={15} /> Storage</span><strong>{Number(results.demand.storage_tb).toLocaleString()} TB</strong></div>
-            <div><span><ServerIcon size={15} /> Racks</span><strong>{requirements?.rack_count ?? '—'}</strong></div>
-            <div><span><BoltIcon size={15} /> Power cap</span><strong>{requirements?.rack_power_kw ?? '—'} kW / rack</strong></div>
-            <div><span><DollarIcon size={15} /> Budget</span><strong>{formatMoney(requirements?.budget_usd ?? 0)}</strong></div>
-            <div>
-              <span><ShieldIcon size={15} /> Resilience</span>
-              <strong>{requirements?.n_plus_one ? 'N+1 HA' : 'Standard'}</strong>
-            </div>
-          </div>
-
-          <div className="recap-tip">
-            <CheckCircleIcon size={16} />
-            <p>
-              All totals and checks are verified deterministically by Python against the 29-SKU hardware catalogue.
-            </p>
-          </div>
-        </aside>
-
-        <div className="compare-main">
-          <div className="page-heading">
-            <span className="eyebrow">Step 2 of 5 · Compare alternatives</span>
-            <h1>Compare designs</h1>
-            <p>
-              Review generated options side-by-side and choose one to assemble and customize in Rack Studio.
-            </p>
-          </div>
-
-          <div className="step-guide-strip">
-            <strong>Step guide:</strong> Each option includes servers plus required infrastructure (switches, PDUs, cabinets). Click <em>Open in Rack Studio</em> on your preferred option to see every chassis and its role.
-          </div>
-
-          {results.warning && (
-            <div className="warning-box" role="status" style={{ marginBottom: '12px' }}>
-              <strong><AlertTriangleIcon size={14} /> AI fallback active</strong>
-              <p>{results.warning}</p>
-            </div>
+          {guidance.min_feasible_cost && guidance.recommended_budget_usd && onAdjustBudget && (
+            <button
+              type="button"
+              className="primary budget-adjust-btn"
+              onClick={() => onAdjustBudget(guidance.recommended_budget_usd)}
+            >
+              Adjust budget to {formatMoney(guidance.recommended_budget_usd)} &amp; re-compare
+            </button>
           )}
-
-          <div className="compare-grid">
-            {options.map(option => {
-              const isRecommended = option.name === 'Balanced' && option.valid;
-              const isReference = option.name === 'Rule-based reference';
-              const hostCount = option.design.racks
-                .flatMap(r => r.items)
-                .filter(i => ['compute', 'storage', 'accelerator'].includes(catalog[i.sku]?.category)).length;
-              const hasPhysical = option.report.issues.some(i => i.physical);
-              const roleCounts = option.design.racks.flatMap(r => r.items).reduce((acc, item) => {
-                const cat = catalog[item.sku]?.category;
-                if (cat) acc[cat] = (acc[cat] || 0) + 1;
-                return acc;
-              }, {});
-
-              return (
-                <article
-                  key={option.name}
-                  className={`panel compare-card${isRecommended ? ' recommended' : ''}${isReference ? ' reference' : ''}`}
-                >
-                  <div className="compare-card-top">
-                    <div className="compare-title-row">
-                      <h2>{option.name}</h2>
-                      {isRecommended && <span className="pill mint">Recommended</span>}
-                      {isReference && <span className="pill slate">Baseline</span>}
-                      {!isRecommended && !isReference && (
-                        <span className={`pill ${option.valid ? 'mint' : 'amber'}`}>
-                          {option.valid ? 'Valid' : 'Draft'}
-                        </span>
-                      )}
-                    </div>
-                    <p className="compare-subtitle">
-                      {isReference
-                        ? 'Deterministic sizing reference for comparison.'
-                        : option.name === 'Lowest cost'
-                          ? 'Meets requirements at the lowest estimated cost.'
-                          : option.name === 'Balanced'
-                            ? 'Optimal mix of headroom, power, and budget.'
-                            : 'Maximum capacity for future cluster growth.'}
-                    </p>
-                  </div>
-
-                  <RackPreviewElevation rack={option.design.racks[0]} catalog={catalog} />
-
-                  <div className="role-summary-strip">
-                    {Object.entries(roleCounts).map(([cat, qty]) => {
-                      const role = getRoleInfo(cat);
-                      return (
-                        <span key={cat} className={`role-pill ${role.colorClass}`} title={role.purpose}>
-                          {qty}× {role.short}
-                        </span>
-                      );
-                    })}
-                  </div>
-
-                  <div className="compare-stats">
-                    <div><span><ServerIcon size={14} /> Hosts</span><strong>{hostCount}</strong></div>
-                    <div><span><CpuIcon size={14} /> Total vCPU</span><strong>{option.report.totals.cpu.toLocaleString()}</strong></div>
-                    <div><span><MemoryIcon size={14} /> Total RAM</span><strong>{option.report.totals.ram_gb.toLocaleString()} GB</strong></div>
-                    <div><span><StorageIcon size={14} /> Storage</span><strong>{Number(option.report.totals.storage_tb.toFixed(1))} TB</strong></div>
-                    <div><span><BoltIcon size={14} /> Peak power</span><strong>{(option.report.totals.watts / 1000).toFixed(2)} kW</strong></div>
-                    <div><span><ShieldIcon size={14} /> N-1 vCPU</span><strong>{option.report.surviving.cpu.toLocaleString()}</strong></div>
-                    <div className="cost-row">
-                      <span><DollarIcon size={14} /> Est. cost</span>
-                      <strong className={isRecommended ? 'cost-badge' : ''}>{formatMoney(option.report.totals.cost)}</strong>
-                    </div>
-                  </div>
-
-                  <div className={`compare-note ${option.valid ? 'ok' : 'warn'}`}>
-                    {option.valid ? <CheckCircleIcon size={15} /> : <AlertTriangleIcon size={15} />}
-                    <span>{tradeoffNote(option.name, option.valid, option.report.issues)}</span>
-                  </div>
-
-                  {option.repair_trace?.length > 0 && (
-                    <details className="trace-box">
-                      <summary>
-                        AI validation trace · {option.repair_trace.length} attempt{option.repair_trace.length === 1 ? '' : 's'}
-                      </summary>
-                      {option.repair_trace.map(attempt => (
-                        <div className="trace-step" key={attempt.attempt}>
-                          <div className="trace-step-head">
-                            <strong>Attempt {attempt.attempt} · {attempt.valid ? 'Valid' : 'Fixed on retry'}</strong>
-                            <small className="mono">
-                              {attempt.latency_ms !== undefined ? `${Math.round(attempt.latency_ms)} ms` : ''}
-                              {attempt.tokens ? ` · ${attempt.tokens} tok` : ''}
-                            </small>
-                          </div>
-                          {attempt.issues?.length > 0 && (
-                            <ul>{attempt.issues.map((issue, idx) => <li key={idx}>{issue.message}</li>)}</ul>
-                          )}
-                        </div>
-                      ))}
-                    </details>
-                  )}
-
-                  <button
-                    className={isRecommended ? 'primary compare-cta' : 'secondary compare-cta'}
-                    disabled={hasPhysical}
-                    onClick={() => onSelect(option)}
-                  >
-                    Open in Rack Studio <ArrowRightIcon size={16} />
-                  </button>
-                </article>
-              );
-            })}
-          </div>
         </div>
+      )}
+      <div className="premium-table-frame">
+        <table aria-label="Rack design comparison">
+          <thead><tr>
+            <th scope="col" className="comparison-metric-label">Metric</th>
+            {options.map(option => (
+              <th key={option.name} scope="col" className={option.name === active.name ? 'chosen' : ''}>
+                <button type="button" onClick={() => setSelected(option.name)}
+                  aria-pressed={option.name === active.name} className="premium-design-select">
+                  <div className="compare-rack-visual" aria-hidden="true">
+                    {option.design.racks.slice(0, 2).map(rack => <StudioElevation key={rack.id}
+                      rack={rack} catalog={catalog} rackUnits={requirements?.rack_units} />)}
+                  </div>
+                  <span>{option.name}</span>
+                </button>
+              </th>
+            ))}
+          </tr></thead>
+          <tbody>{rows.map(([label, value]) => (
+            <tr key={label}><th scope="row">{label}</th>
+              {options.map(option => (
+                <td key={option.name} className={option.name === active.name ? 'chosen' : ''}>{value(option)}</td>
+              ))}
+            </tr>
+          ))}</tbody>
+        </table>
+      </div>
+      <div className="premium-comparison-footer">
+        <div className="premium-compare-tools">
+          {results.baseline && <button type="button" className="ghost-btn" aria-pressed={showReference}
+            onClick={() => setShowReference(value => !value)}>
+            {showReference ? 'Hide rule-based reference' : 'Show rule-based reference'}
+          </button>}
+          {(active.repair_trace?.length > 0 || active.report.issues.length > 0) && (
+            <details className="premium-disclosure"><summary>Validation details</summary>
+              {active.report.issues.length > 0 && <ul>{active.report.issues.map((issue, i) => <li key={i}>{issue.message}</li>)}</ul>}
+              {active.repair_trace?.map(attempt => <div className="trace-step" key={attempt.attempt}>
+                <strong>Attempt {attempt.attempt} · {attempt.valid ? 'Pass' : 'Needs review'}</strong>
+                {attempt.issues?.length > 0 && <ul>{attempt.issues.map((issue, i) => <li key={i}>{issue.message}</li>)}</ul>}
+              </div>)}
+            </details>
+          )}
+        </div>
+        <button className="primary" disabled={physical} onClick={() => onSelect(active)}>
+          Open Rack Studio <ArrowRightIcon size={17} />
+        </button>
       </div>
     </section>
   );

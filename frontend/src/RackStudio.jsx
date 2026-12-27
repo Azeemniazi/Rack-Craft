@@ -1,17 +1,22 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { read } from './api';
 import { getRoleInfo, specSummary } from './equipmentInfo';
+import { CabinetFrame, StudioHardware } from './StudioArtwork';
 import {
   AlertTriangleIcon,
   ArrowRightIcon,
   BoltIcon,
   CheckCircleIcon,
+  CpuIcon,
+  ExternalLinkIcon,
+  LayersIcon,
+  MessageSquareIcon,
   PauseIcon,
   PlayIcon,
   PlusIcon,
   SearchIcon,
+  SendIcon,
   ShieldIcon,
-  SparklesIcon,
   TrashIcon,
   UndoIcon,
   ZapIcon,
@@ -25,7 +30,7 @@ export function Chassis({ spec, compact = false }) {
   const category = spec?.category || 'compute';
   const gpuTag = spec?.gpu_count ? `${spec.gpu_count}× ${spec.gpu_model}` : null;
   return (
-    <span className={`chassis-face ${category}${compact ? ' compact' : ''}`} aria-hidden="true">
+    <span className={`chassis-face ${category}${compact ? ' compact' : ''}`} data-units={spec?.u} aria-hidden="true">
       <span className="handle" />
       {category === 'storage' ? (
         <span className="lff-bays">
@@ -96,7 +101,7 @@ function issueChips(issues) {
 }
 
 export default function RackStudio({
-  design, requirements, active, setActive, catalog, rackUnits, report, progress, busy,
+  design, plannedDesign, requirements, active, setActive, catalog, rackUnits, report, progress, busy,
   assemblySpeed = 'slow', setAssemblySpeed, assemblyPaused = false, onTogglePause, onSkipAssembly,
   onBuild, onBuildAll, onQuickFillAll, onApplyFixedDesign, onFinish, onChange, onUndoEdit, canUndoEdit, onClearRack, onFloor,
   completed, confirmed,
@@ -104,24 +109,43 @@ export default function RackStudio({
   const [drag, setDrag] = useState(null);
   const [hoverU, setHoverU] = useState(null);
   const [selected, setSelected] = useState(null);
-  const [filter, setFilter] = useState('All');
+  const [manualPlacement, setManualPlacement] = useState(null);
+  const [filter, setFilter] = useState('Compute');
   const [search, setSearch] = useState('');
   const [thermalMode, setThermalMode] = useState(false);
+  const [rackView, setRackView] = useState('front');
   const [failedItemId, setFailedItemId] = useState(null);
   const [aiFixing, setAiFixing] = useState(false);
   const [fixPreview, setFixPreview] = useState(null);
   const [fixError, setFixError] = useState('');
+  const [panelTab, setPanelTab] = useState('inspector');
+  const [copilotInput, setCopilotInput] = useState('');
+  const [copilotBusy, setCopilotBusy] = useState(false);
+  const [copilotMessages, setCopilotMessages] = useState([]);
+  const copilotFeedRef = useRef(null);
   const stageRef = useRef(null);
   const viewport = useRef(null);
+  const bayRef = useRef(null);
+  const dragSession = useRef(null);
+  const draggedClick = useRef(false);
   const railRef = useRef(null);
   const latestChassis = useRef(null);
   const prevProgressRack = useRef(null);
   const rack = design.racks.find(item => item.id === active) || design.racks[0];
   const values = report?.racks[rack.id];
   const picked = rack.items.find(item => item.id === selected);
-  const list = Object.values(catalog).filter(spec =>
-    (filter === 'All' || spec.category === filter) &&
-    `${spec.name} ${spec.id}`.toLowerCase().includes(search.trim().toLowerCase()));
+  const categories = {
+    Compute: ['compute', 'accelerator'],
+    Storage: ['storage'],
+    Network: ['network'],
+    Power: ['power', 'ups'],
+    Cabinets: ['enclosure'],
+  };
+  const equipment = Object.values(catalog);
+  const query = search.trim().toLowerCase();
+  const list = equipment.filter(spec => query
+    ? `${spec.name} ${spec.id}`.toLowerCase().includes(query)
+    : categories[filter].includes(spec.category));
   const activeDrag = drag && catalog[drag.sku];
   const isAssembling = busy && progress?.rack === rack.id;
   const assemblingEntry = isAssembling && progress?.entry ? progress.entry : null;
@@ -129,7 +153,7 @@ export default function RackStudio({
   const seatDurationMap = { slow: '1.05s', normal: '0.6s', fast: '0.22s' };
   const seatDurationCss = seatDurationMap[assemblySpeed] || '1.05s';
 
-  useEffect(() => { setSelected(null); setDrag(null); setHoverU(null); }, [rack.id]);
+  useEffect(() => { setSelected(null); setDrag(null); setHoverU(null); setManualPlacement(null); }, [rack.id]);
   useEffect(() => {
     if (failedItemId && !design.racks.some(r => r.items.some(i => i.id === failedItemId))) {
       setFailedItemId(null);
@@ -139,14 +163,76 @@ export default function RackStudio({
     if (report?.valid) setFixPreview(null);
   }, [report]);
   useEffect(() => {
-    if (isAssembling && progress?.phase === 'seating' && progress?.item) {
-      setSelected(progress.item);
+    if (panelTab === 'copilot' && copilotFeedRef.current) {
+      copilotFeedRef.current.scrollTop = copilotFeedRef.current.scrollHeight;
     }
-  }, [isAssembling, progress?.phase, progress?.item]);
+  }, [copilotMessages, copilotBusy, panelTab]);
+
+  async function sendCopilot(promptOverride) {
+    const instruction = (promptOverride ?? copilotInput).trim();
+    if (!instruction || copilotBusy) return;
+    setPanelTab('copilot');
+    setCopilotInput('');
+    const userMsg = { id: crypto.randomUUID(), role: 'user', content: instruction };
+    const nextHistory = copilotMessages
+      .slice(-4)
+      .map(m => ({ role: m.role, content: m.content }));
+    setCopilotMessages(prev => [...prev, userMsg]);
+    setCopilotBusy(true);
+    try {
+      const res = await read('/designs/copilot', {
+        requirements,
+        design,
+        instruction,
+        history: nextHistory,
+      });
+      setCopilotMessages(prev => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          role: 'assistant',
+          mode: res.mode,
+          content: res.reply,
+          proposed_design: res.proposed_design,
+          proposed_report: res.proposed_report,
+          proposed_requirements: res.proposed_requirements,
+          diff: res.diff,
+          provider: res.provider,
+          model: res.model,
+          latency_ms: res.latency_ms,
+          applied: false,
+          discarded: false,
+        },
+      ]);
+    } catch (err) {
+      setCopilotMessages(prev => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          role: 'assistant',
+          mode: 'error',
+          content: err.message || 'Copilot request failed.',
+        },
+      ]);
+    } finally {
+      setCopilotBusy(false);
+    }
+  }
+
+  function applyCopilotDiff(msgId) {
+    const msg = copilotMessages.find(m => m.id === msgId);
+    if (!msg || !msg.proposed_design || !msg.proposed_report || !onApplyFixedDesign) return;
+    onApplyFixedDesign(msg.proposed_design, msg.proposed_report, msg.proposed_requirements);
+    setCopilotMessages(prev => prev.map(m => (m.id === msgId ? { ...m, applied: true } : m)));
+  }
+
+  function discardCopilotDiff(msgId) {
+    setCopilotMessages(prev => prev.map(m => (m.id === msgId ? { ...m, discarded: true } : m)));
+  }
   useEffect(() => {
     const activeRack = progress?.rack || null;
-    if (activeRack && activeRack !== prevProgressRack.current) {
-      stageRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (activeRack && activeRack !== prevProgressRack.current && window.innerWidth <= 1030) {
+      stageRef.current?.scrollIntoView({ behavior: 'instant', block: 'start' });
     }
     prevProgressRack.current = activeRack;
   }, [progress?.rack]);
@@ -154,7 +240,9 @@ export default function RackStudio({
     const container = viewport.current;
     if (!isAssembling || !assemblingEntry) return;
     if (assemblingEntry.start_u === null) {
-      railRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      if (window.innerWidth <= 1030) {
+        railRef.current?.scrollIntoView({ behavior: 'instant', block: 'nearest' });
+      }
       return;
     }
     if (!container) return;
@@ -162,22 +250,24 @@ export default function RackStudio({
     const midU = assemblingEntry.start_u + Math.floor((span - 1) / 2);
     const targetEl = container.querySelector(`[data-u="${midU}"]`) || latestChassis.current;
     if (!targetEl) return;
-    const containerRect = container.getBoundingClientRect();
-    const targetRect = targetEl.getBoundingClientRect();
-    const offset = targetRect.top - containerRect.top - container.clientHeight / 2 + targetRect.height / 2;
-    container.scrollTo({ top: Math.max(0, container.scrollTop + offset), behavior: 'smooth' });
+    targetEl.scrollIntoView({
+      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
+      block: 'nearest',
+    });
   }, [progress?.item, progress?.phase, rack.id, isAssembling, assemblingEntry, assemblingSpec]);
 
   function moveOrAdd(data, start) {
-    if (!data || busy) return;
+    if (!data || busy || (start !== null && !freeAt(catalog[data.sku], start, data.id))) return;
     const next = rack.items.slice();
+    const id = data.id || crypto.randomUUID();
     if (data.id) {
       const index = next.findIndex(item => item.id === data.id);
-      if (index < 0) return;
+      if (index < 0 || next[index].start_u === start) return;
       next[index] = { ...next[index], start_u: start };
     } else {
-      next.push({ id: crypto.randomUUID(), sku: data.sku, start_u: start });
+      next.push({ id, sku: data.sku, start_u: start });
     }
+    if (start !== null) setManualPlacement({ id, start });
     onChange(rack.id, next);
   }
 
@@ -195,19 +285,53 @@ export default function RackStudio({
     moveOrAdd({ sku: spec.id }, position);
   }
 
-  function dragStart(event, data) {
-    setDrag(data);
-    event.dataTransfer.setData('text/plain', JSON.stringify(data));
-    event.dataTransfer.effectAllowed = data.id ? 'move' : 'copy';
+  function beginDrag(event, data) {
+    if (busy || event.button !== 0 || !event.isPrimary || !catalog[data.sku]?.u) return;
+    const target = event.target.closest('button, a');
+    if (target?.matches('a') || (event.pointerType === 'touch' && !target)) return;
+    dragSession.current = { data, x: event.clientX, y: event.clientY, pointer: event.pointerId, moved: false };
+    (target || event.currentTarget).setPointerCapture(event.pointerId);
   }
 
-  function clearDrag() { setDrag(null); setHoverU(null); }
+  function unitAtPointer(event) {
+    const bounds = bayRef.current?.getBoundingClientRect();
+    if (!bounds || event.clientX < bounds.left || event.clientX >= bounds.right ||
+      event.clientY < bounds.top || event.clientY >= bounds.bottom) return null;
+    return rackUnits - Math.floor((event.clientY - bounds.top) / bounds.height * rackUnits);
+  }
 
-  const rawDropU = hoverU !== null && activeDrag ? hoverU - activeDrag.u + 1 : null;
-  const previewU = rawDropU !== null && activeDrag
-    ? Math.max(1, Math.min(rackUnits - activeDrag.u + 1, rawDropU))
-    : null;
-  const firstRow = start => rackUnits - start - activeDrag.u + 2;
+  function dropStart(u, units) {
+    return Math.max(1, Math.min(rackUnits - units + 1, u - units + 1));
+  }
+
+  function followDrag(event) {
+    const session = dragSession.current;
+    if (!session || session.pointer !== event.pointerId) return;
+    if (!session.moved && Math.hypot(event.clientX - session.x, event.clientY - session.y) < 5) return;
+    session.moved = true;
+    setDrag(session.data);
+    setHoverU(unitAtPointer(event));
+  }
+
+  function finishDrag(event) {
+    const session = dragSession.current;
+    if (!session || session.pointer !== event.pointerId) return;
+    const u = event.type === 'pointerup' ? unitAtPointer(event) : null;
+    if (session.moved && u !== null) moveOrAdd(session.data, dropStart(u, catalog[session.data.sku].u));
+    draggedClick.current = session.moved;
+    dragSession.current = null;
+    setDrag(null);
+    setHoverU(null);
+  }
+
+  function suppressDragClick(event) {
+    if (!draggedClick.current || event.detail === 0) return;
+    draggedClick.current = false;
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  const previewU = hoverU !== null && activeDrag ? dropStart(hoverU, activeDrag.u) : null;
   const invalidDrop = previewU !== null && !freeAt(activeDrag, previewU, drag.id);
 
   const warnings = report?.issues?.filter(issue => issue.rack_id === null || issue.rack_id === rack.id) || [];
@@ -239,6 +363,11 @@ export default function RackStudio({
   const powerPct = powerLimitKw > 0 ? Math.min(100, (rackPowerKw / powerLimitKw) * 100) : 0;
 
   const installedCount = rack.items.filter(item => item.start_u !== null).length;
+  const plannedItems = plannedDesign?.racks.find(entry => entry.id === rack.id)?.items
+    .filter(item => item.start_u !== null) || [];
+  const pendingItems = builtIds.has(rack.id) ? [] : plannedItems.filter(item =>
+    !rack.items.some(installed => installed.sku === item.sku && installed.start_u === item.start_u));
+  const assemblyTotal = builtIds.has(rack.id) ? installedCount : Math.max(installedCount, plannedItems.length);
   const installedSorted = rack.items
     .slice()
     .sort((a, b) => (b.start_u ?? -1) - (a.start_u ?? -1));
@@ -318,125 +447,15 @@ export default function RackStudio({
   const isAllValid = report && allIssues.length === 0;
 
   return (
-    <section className="fade-in">
+    <section className={'premium-rack-studio' + (drag ? ' dragging' : '') + (isAssembling ? ' assembling' : '') + (assemblyPaused ? ' paused' : '')}
+      onPointerDownCapture={() => { draggedClick.current = false; }}
+      onPointerMove={followDrag} onPointerUp={finishDrag} onPointerCancel={finishDrag}
+      onClickCapture={suppressDragClick}>
       <div className="page-heading studio-heading">
         <div>
-          <span className="eyebrow">Step 3 of 5 · Equipment studio</span>
           <h1>Rack Studio</h1>
-          {requirements && (
-            <p>
-              {requirements.project} · {demand.cpu} vCPU · {demand.ram_gb} GB RAM · {Number(demand.storage_tb.toFixed(1))} TB · Max {powerLimitKw} kW/rack · {formatMoney(budgetLimit)} budget
-            </p>
-          )}
-        </div>
-        <div className="actions">
-          {onUndoEdit && (
-            <button className="secondary" onClick={onUndoEdit} disabled={busy || !canUndoEdit} title="Undo last rack edit">
-              <UndoIcon size={15} /> Undo
-            </button>
-          )}
-          {onClearRack && (
-            <button className="secondary" onClick={() => onClearRack(rack.id)} disabled={busy || rack.items.length === 0}>
-              <TrashIcon size={15} /> Clear
-            </button>
-          )}
-          {!allBuilt && onQuickFillAll && (
-            <button className="secondary" onClick={onQuickFillAll} disabled={busy} title="Instantly populate all racks from the selected plan">
-              <ZapIcon size={15} /> Quick-fill all
-            </button>
-          )}
-          <button className={allBuilt ? 'primary' : 'secondary'} onClick={onFloor} disabled={busy}>
-            STDC Floor <ArrowRightIcon size={15} />
-          </button>
         </div>
       </div>
-
-      {/* Assembly Banner: always tells the user exactly what to do next */}
-      <div className="step-guide-strip">
-        <strong>Step guide:</strong> Click any device in the rack or list to see <em>what it does</em> (Compute, Storage, Switch, PDU, UPS, or Cabinet). Drag devices to move them, test <em>Thermal</em> or <em>Simulate Failure</em>, then continue to STDC Floor placement.
-      </div>
-      {!isRackBuilt ? (
-        <div className="assembly-callout">
-          <div>
-            <strong>{rack.id} is ready to assemble.</strong>
-            <span>
-              Watch each chassis slide into its numbered U-slot live, quick-fill all {design.racks.length} racks at once,
-              or drag hardware manually from the catalogue.
-            </span>
-          </div>
-          <div className="actions">
-            {setAssemblySpeed && (
-              <div className="assembly-speed-group" role="group" aria-label="Assembly animation speed">
-                {[
-                  ['slow', 'Slow'],
-                  ['normal', 'Normal'],
-                  ['fast', 'Fast'],
-                ].map(([val, label]) => (
-                  <button
-                    key={val}
-                    type="button"
-                    className={assemblySpeed === val ? 'selected' : ''}
-                    aria-pressed={assemblySpeed === val}
-                    onClick={() => setAssemblySpeed(val)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            )}
-            {rack.items.some(item => item.start_u !== null) && (
-              <button className="secondary" onClick={() => onFinish(rack.id)} disabled={busy}>
-                Mark {rack.id} ready
-              </button>
-            )}
-            {unbuiltRacks.length > 1 && onBuildAll ? (
-              <>
-                <button className="secondary" onClick={() => onBuild(rack.id)} disabled={busy}>
-                  <PlayIcon size={14} /> Assemble {rack.id} only
-                </button>
-                <button className="primary" onClick={onBuildAll} disabled={busy}>
-                  <PlayIcon size={15} />
-                  {isAssembling ? `Assembling ${progress.index}/${progress.total}…` : `Assemble all ${unbuiltRacks.length} racks live`}
-                </button>
-              </>
-            ) : (
-              <button className="primary" onClick={() => onBuild(rack.id)} disabled={busy}>
-                <PlayIcon size={15} />
-                {isAssembling ? `Assembling ${progress.index}/${progress.total}…` : `Assemble ${rack.id} live`}
-              </button>
-            )}
-          </div>
-        </div>
-      ) : (
-        <div className="assembly-callout done">
-          <div>
-            <strong><CheckCircleIcon size={16} /> {rack.id} assembled ({installedCount} chassis · {values?.occupied_u ?? 0}U used)</strong>
-            <span>
-              {allBuilt
-                ? 'All racks are populated. Customize via drag-and-drop or continue to STDC Floor placement.'
-                : `${completed.length} of ${design.racks.length} racks built. Continue with ${nextUnbuilt.id} to complete the cluster.`}
-            </span>
-          </div>
-          <div className="actions">
-            {!allBuilt && nextUnbuilt ? (
-              <>
-                {unbuiltRacks.length > 1 && onBuildAll && (
-                  <button className="secondary" onClick={onBuildAll} disabled={busy}>
-                    Assemble remaining ({unbuiltRacks.length})
-                  </button>
-                )}
-                <button className="primary" onClick={() => onBuild(nextUnbuilt.id)} disabled={busy}>
-                  <PlayIcon size={15} /> Assemble {nextUnbuilt.id} live
-                </button>
-              </>
-            ) : (
-              <button className="primary" onClick={onFloor} disabled={busy}>
-                Place on STDC Floor <ArrowRightIcon size={15} />
-              </button>
-            )}
-          </div>
-        </div>
-      )}
 
       <div className="rack-tabs" aria-label="Racks">
         {design.racks.map(entry => {
@@ -453,10 +472,9 @@ export default function RackStudio({
               className={rack.id === entry.id ? 'selected' : ''}
               onClick={() => setActive(entry.id)}
               aria-pressed={rack.id === entry.id}
+              title={`${entry.id} · ${statusLabel}`}
             >
-              <i className={confirmed[entry.id] ? 'placed' : completed.includes(entry.id) ? 'built' : ''} />
               {entry.id}
-              <em className="tab-state">{statusLabel}</em>
             </button>
           );
         })}
@@ -464,38 +482,28 @@ export default function RackStudio({
 
       <div className="studio">
         <aside className="panel catalogue">
-          <h2>Equipment catalogue</h2>
-          <p>Drag onto the rack or click + to insert.</p>
+          <h2>Catalogue</h2>
           <div className="search-field compact-search">
             <SearchIcon size={15} />
             <input
               type="search"
               aria-label="Search equipment catalogue"
-              placeholder="Find hardware…"
+              placeholder="Search hardware…"
               value={search}
               onChange={event => setSearch(event.target.value)}
             />
           </div>
           <div className="cat-pills" role="tablist" aria-label="Equipment categories">
-            {[
-              ['All', 'All'],
-              ['compute', 'Compute'],
-              ['storage', 'Storage'],
-              ['accelerator', 'GPU'],
-              ['network', 'Network'],
-              ['power', 'PDU'],
-              ['ups', 'UPS'],
-              ['enclosure', 'Rack'],
-            ].map(([val, label]) => (
+            {Object.entries(categories).map(([label, group]) => (
               <button
                 type="button"
-                key={val}
+                key={label}
                 role="tab"
-                aria-selected={filter === val}
-                className={filter === val ? 'selected' : ''}
-                onClick={() => setFilter(val)}
+                aria-selected={!query && filter === label}
+                className={!query && filter === label ? 'selected' : ''}
+                onClick={() => { setFilter(label); setSearch(''); }}
               >
-                {label}
+                {label} <span>({equipment.filter(spec => group.includes(spec.category)).length})</span>
               </button>
             ))}
           </div>
@@ -505,55 +513,41 @@ export default function RackStudio({
               <div
                 className="catalogue-item"
                 key={spec.id}
-                draggable={!busy && spec.u > 0}
-                onDragStart={event => dragStart(event, { sku: spec.id })}
-                onDragEnd={clearDrag}
+                data-mountable={spec.u > 0}
+                onPointerDown={event => beginDrag(event, { sku: spec.id })}
               >
-                <Chassis spec={spec} />
-                <div>
-                  <span className={`role-pill ${getRoleInfo(spec.category).colorClass}`}>{getRoleInfo(spec.category).short}</span>
-                  <strong>{spec.name}</strong>
+                <div className="studio-item-body">
+                  {spec.category === 'enclosure' ? <Chassis spec={spec} /> : <StudioHardware spec={spec} thumbnail />}
+                  <strong>{spec.name.split(' · ')[0]}</strong>
                   <span>{spec.usable_u ?? spec.u}U · {spec.watts ? `${spec.watts} W · ` : ''}{formatMoney(spec.price)}</span>
-                  <a href={spec.source_url} target="_blank" rel="noreferrer">Datasheet</a>
                 </div>
-                <button
-                  onClick={() => add(spec)}
-                  disabled={busy || (spec.u > 0 && !Array.from(
-                    { length: rackUnits }, (_, i) => i + 1).some(u => freeAt(spec, u)))}
-                  className="icon-button"
-                  aria-label={'Add ' + spec.name}
-                >
-                  <PlusIcon size={15} />
-                </button>
+                <div className="studio-item-actions">
+                  <button
+                    onClick={() => add(spec)}
+                    disabled={busy || (spec.u > 0 && !Array.from(
+                      { length: rackUnits }, (_, i) => i + 1).some(u => freeAt(spec, u)))}
+                    className="studio-item-add"
+                    title={spec.u > 0 ? 'Add to first free slot or drag to a rack unit' : 'Add to cabinet'}
+                    aria-label={'Add ' + spec.name}
+                  >
+                    {spec.u > 0 ? <span className="studio-grip" aria-hidden="true" /> : <PlusIcon size={15} />}
+                  </button>
+                  {spec.source_url && <a href={spec.source_url} target="_blank" rel="noreferrer" aria-label={`${spec.name} datasheet`} title="Datasheet"><ExternalLinkIcon size={13} /></a>}
+                </div>
               </div>
             ))}
           </div>
         </aside>
 
         <div ref={stageRef} className={'rack-stage panel' + (isAssembling ? ' assembling' : '')}>
-          <div className="stage-header">
-            <strong>{rack.id}</strong>
-            <div className="stage-controls">
-              <span>{values?.occupied_u ?? 0} / {rackUnits}U · {installedCount} chassis</span>
-              <button
-                type="button"
-                className={`mini-toggle${thermalMode ? ' thermal-on' : ''}`}
-                onClick={() => setThermalMode(v => !v)}
-                aria-pressed={thermalMode}
-                title="Toggle thermal wattage heatmap overlay"
-              >
-                <BoltIcon size={12} /> {thermalMode ? 'Thermal ON' : 'Thermal'}
-              </button>
-              <button
-                type="button"
-                className={`mini-toggle${failedItemId ? ' fail-on' : ''}`}
-                disabled={!allServerItems.length}
-                onClick={toggleSimulateLargestFailure}
-                title="Simulate worst-case single server failure"
-              >
-                <ShieldIcon size={12} /> {failedItemId ? 'Restore Host' : 'Simulate Failure'}
-              </button>
+          <div className="rack-view-bar">
+            <div className="segment" role="group" aria-label="Rack elevation view">
+              <button type="button" className={rackView === 'front' ? 'selected' : ''} onClick={() => setRackView('front')}>Front</button>
+              <button type="button" className={rackView === 'rear' ? 'selected' : ''} onClick={() => setRackView('rear')}>Rear Cabling</button>
             </div>
+            <span className="mono rack-view-meta">
+              {requirements?.dual_network ? 'Dual A/B feeds · Redundant ToR' : 'Feed A · Single ToR'}
+            </span>
           </div>
           {failedEntry && (
             <div className={`failure-banner ${simPassesAll ? 'survived' : 'shortfall'}`} role="status">
@@ -566,6 +560,350 @@ export default function RackStudio({
               </span>
             </div>
           )}
+          {rackView === 'rear' ? (() => {
+            const hasDual = Boolean(requirements?.dual_network || pduList.length >= 2);
+            const switches = rack.items.filter(it => catalog[it.sku]?.category === 'network' && it.start_u !== null);
+            const rearItems = rack.items
+              .filter(it => it.start_u !== null && catalog[it.sku])
+              .sort((a, b) => b.start_u - a.start_u);
+            return (
+              <div className="rear-cabinet-wrap">
+                <div className="rear-pdu rear-pdu-a" title="PDU Feed A (Primary)">
+                  <span>PDU A</span>
+                  <small>{(rackPowerKw / (hasDual ? 2 : 1)).toFixed(2)} kW</small>
+                </div>
+                <div className="rear-cabinet">
+                  <div className="rear-head">{rack.id} · Rear Backplane &amp; Power Paths ({switches.length} ToR switch{switches.length === 1 ? '' : 'es'})</div>
+                  {rearItems.length === 0 ? (
+                    <p className="muted-note" style={{ padding: '48px 16px', textAlign: 'center' }}>Assemble or drag hardware to visualize A/B power &amp; uplink cabling.</p>
+                  ) : (
+                    <div className="rear-stack">
+                      {rearItems.map(item => {
+                        const spec = catalog[item.sku];
+                        const isFailed = failedItemId === item.id;
+                        const isNet = spec.category === 'network';
+                        return (
+                          <div
+                            key={item.id}
+                            className={`rear-unit ${spec.category}${isFailed ? ' failed' : ''}`}
+                            onClick={() => setSelected(item.id)}
+                          >
+                            <span className="rear-cable-a" title="Power Feed A connected" />
+                            <div className="rear-chassis">
+                              <span className="rear-u">U{item.start_u}</span>
+                              <div className="rear-fans" aria-hidden="true"><i /><i /><i /></div>
+                              <strong className="rear-name">{isFailed ? `OFFLINE · ${spec.name.split(' · ')[0]}` : spec.name.split(' · ')[0]}</strong>
+                              <span className="rear-ports">
+                                <em className="psu-pill">PSU-A</em>
+                                <em className={`psu-pill${hasDual ? ' b' : ' off'}`}>PSU-B</em>
+                                {!isNet && <em className="nic-pill">{hasDual ? '2×25G' : '25G'}</em>}
+                              </span>
+                            </div>
+                            <span className={`rear-cable-b${hasDual ? '' : ' off'}`} title={hasDual ? 'Power Feed B connected' : 'No redundant Feed B'} />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+                <div className={`rear-pdu rear-pdu-b${hasDual ? '' : ' off'}`} title={hasDual ? 'PDU Feed B (Redundant)' : 'Single-feed design'}>
+                  <span>PDU B</span>
+                  <small>{hasDual ? `${(rackPowerKw / 2).toFixed(2)} kW` : 'N/A'}</small>
+                </div>
+              </div>
+            );
+          })() : (
+          <div className="rack-scroll" ref={viewport}>
+            <div key={rack.id} className="studio-cabinet" style={{ '--rack-units': rackUnits }}>
+            <CabinetFrame />
+            <strong className="studio-ruler-cap">{rackUnits}U</strong>
+            <div
+              ref={bayRef}
+              className={'cabinet' + (drag ? ' dragging' : '') + (isAssembling ? ' assembling' : '')}
+              style={{ '--rack-units': rackUnits, '--seat-duration': seatDurationCss }}
+            >
+              {Array.from({ length: rackUnits }, (_, index) => rackUnits - index).map((u, index) => {
+                const isTargetU = isAssembling &&
+                  assemblingEntry?.start_u !== null &&
+                  assemblingSpec &&
+                  u >= assemblingEntry.start_u &&
+                  u < assemblingEntry.start_u + assemblingSpec.u;
+                const unavailable = activeDrag && !freeAt(activeDrag, dropStart(u, activeDrag.u), drag.id);
+                return (
+                  <div
+                    key={u}
+                    data-u={u}
+                    className={'rack-slot' + (isTargetU ? ' target-u' : '') + (unavailable ? ' unavailable-u' : '')}
+                    style={{ gridRow: index + 1 }}
+                  >
+                    <span>{u}</span>
+                  </div>
+                );
+              })}
+              {isAssembling && progress?.phase === 'targeting' && assemblingEntry?.start_u !== null && assemblingSpec && (() => {
+                const tStart = assemblingEntry.start_u;
+                const tEnd = tStart + assemblingSpec.u - 1;
+                const tRow = rackUnits - tStart - assemblingSpec.u + 2;
+                return (
+                  <div
+                    className="assembly-target"
+                    style={{ gridRow: `${tRow} / span ${assemblingSpec.u}` }}
+                  >
+                    <span>
+                      Locking U{tStart}{assemblingSpec.u > 1 ? `–U${tEnd}` : ''} · {assemblingSpec.name}
+                    </span>
+                  </div>
+                );
+              })()}
+              {previewU !== null && activeDrag && (
+                <div
+                  className={'drop-preview ' + (invalidDrop ? 'invalid' : '')}
+                  style={{ gridRow: `${rackUnits - previewU - activeDrag.u + 2} / span ${activeDrag.u}` }}
+                >
+                  {!invalidDrop && <div className="studio-drop-hardware"><StudioHardware spec={activeDrag} /></div>}
+                </div>
+              )}
+              {rack.items.filter(item => item.start_u !== null && item.start_u >= 1 &&
+                item.start_u + catalog[item.sku].u - 1 <= rackUnits).map(item => {
+                const spec = catalog[item.sku];
+                const isFailed = failedItemId === item.id;
+                const tTier = thermalMode ? thermalTier(spec.watts) : '';
+                const manuallySeated = manualPlacement?.id === item.id && manualPlacement.start === item.start_u;
+                return (
+                  <button
+                    type="button"
+                    key={item.id}
+                    ref={progress?.item === item.id ? latestChassis : undefined}
+                    className={
+                      'mounted ' +
+                      (selected === item.id ? 'picked ' : '') +
+                      (progress?.item === item.id ? 'installing ' : '') +
+                      (manuallySeated ? 'manually-seated ' : '') +
+                      (isFailed ? 'simulated-failure ' : '') +
+                      (thermalMode ? `thermal-${tTier} ` : '')
+                    }
+                    style={{ gridRow: `${rackUnits - item.start_u - spec.u + 2} / span ${spec.u}` }}
+                    title={`${spec.name} · U${item.start_u} · ${spec.watts} W`}
+                    aria-label={'Select ' + spec.name + ' at U' + item.start_u}
+                    onClick={() => setSelected(item.id)}
+                    onPointerDown={event => beginDrag(event, item)}
+                    onAnimationEnd={manuallySeated ? () => setManualPlacement(null) : undefined}
+                  >
+                    <StudioHardware spec={spec} />
+                    <span className="mounted-label">
+                      {isFailed ? `FAULT · ${spec.name}` : spec.name}
+                      <em>{thermalMode ? `${spec.watts} W` : `${spec.u}U`}</em>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            </div>
+            {drag && previewU !== null && activeDrag && (
+              <div className={'drop-banner ' + (invalidDrop ? 'invalid' : '')} role="status">
+                {invalidDrop
+                  ? `Slot occupied at U${previewU}–U${previewU + activeDrag.u - 1} — keeps last valid layout`
+                  : `↓ Drop to place ${activeDrag.name} at U${previewU}${activeDrag.u > 1 ? `–U${previewU + activeDrag.u - 1}` : ''}`}
+              </div>
+            )}
+          </div>
+          )}
+          {thermalMode && (
+            <div className="thermal-legend">
+              <span><i className="cool" />Cool (&lt;450 W)</span>
+              <span><i className="warm" />Warm (450–850 W)</span>
+              <span><i className="hot" />Hot (&gt;850 W)</span>
+              <strong>{btuHr.toLocaleString()} BTU/hr · {coolingTons} tons</strong>
+            </div>
+          )}
+          <div
+            ref={railRef}
+            className={'rail' + (isAssembling && assemblingEntry?.start_u === null ? ' assembling-0u' : '')}
+          >
+            <span>Cabinet &amp; vertical equipment</span>
+            {rack.items.filter(item => item.start_u === null).length === 0 ? (
+              <small className="muted-note">No enclosure or 0U vertical PDU installed yet.</small>
+            ) : (
+              rack.items.filter(item => item.start_u === null).map(item => (
+                <button
+                  key={item.id}
+                  className={
+                    (selected === item.id ? 'selected ' : '') +
+                    (isAssembling && progress?.item === item.id ? 'installing-0u' : '')
+                  }
+                  onClick={() => setSelected(item.id)}
+                >
+                  {catalog[item.sku].name}
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+
+        <aside className="panel inspector">
+          <div className="studio-inspector-heading">
+            <div>
+              <h2>{panelTab === 'inspector' ? rack.id : 'Rack Copilot'}</h2>
+              <p>{rackUnits}U cabinet</p>
+            </div>
+            <div className="studio-panel-tabs" role="tablist" aria-label="Rack panel mode">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={panelTab === 'inspector'}
+                className={panelTab === 'inspector' ? 'active' : ''}
+                onClick={() => setPanelTab('inspector')}
+              >
+                Inspector
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={panelTab === 'copilot'}
+                className={panelTab === 'copilot' ? 'active' : ''}
+                onClick={() => setPanelTab('copilot')}
+              >
+                <MessageSquareIcon size={13} /> Copilot
+              </button>
+            </div>
+          </div>
+
+          {panelTab === 'copilot' ? (
+            <div className="copilot-panel">
+              <div className="copilot-head">
+                <strong>Rack Copilot</strong>
+                <small>Ask about this build or request validated hardware changes.</small>
+              </div>
+              <div className="copilot-chips">
+                {[
+                  'Explain this build',
+                  'Make it $15k cheaper',
+                  'Add a GPU node',
+                  'Switch to HPE servers',
+                  'Add dual switches & UPS',
+                ].map(prompt => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    className="brief-chip"
+                    disabled={copilotBusy || busy}
+                    onClick={() => sendCopilot(prompt)}
+                  >
+                    {prompt}
+                  </button>
+                ))}
+              </div>
+              <div className="copilot-feed" ref={copilotFeedRef}>
+                {copilotMessages.length === 0 && (
+                  <div className="copilot-empty">
+                    <p>Try a command above or ask things like <em>&ldquo;What happens if the largest server fails?&rdquo;</em> or <em>&ldquo;Balance load across racks.&rdquo;</em></p>
+                  </div>
+                )}
+                {copilotMessages.map(msg => (
+                  <div key={msg.id} className={`copilot-msg ${msg.role}${msg.mode === 'error' ? ' error' : ''}`}>
+                    <p>{msg.content}</p>
+                    {msg.provider && (
+                      <small className="copilot-meta">
+                        {msg.provider} · {msg.model} · {Math.round(msg.latency_ms || 0)} ms
+                      </small>
+                    )}
+                    {msg.mode === 'edit' && msg.diff && (
+                      <div className="copilot-diff-card">
+                        <div className="diff-head">
+                          <strong>Proposed diff</strong>
+                          <span className={`pill ${msg.diff.valid_after ? 'mint' : 'amber'}`}>
+                            {msg.diff.valid_after ? 'Valid' : `Draft · ${msg.diff.issues_after?.length || 0} issue(s)`}
+                          </span>
+                        </div>
+                        {msg.diff.changes?.length > 0 ? (
+                          <ul className="diff-list">
+                            {msg.diff.changes.map((line, i) => (
+                              <li key={i} className={line.startsWith('+') ? 'add' : 'rem'}>{line}</li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <small className="muted-note">Repacked existing hardware with no SKU count change.</small>
+                        )}
+                        <div className="diff-deltas">
+                          <span className={msg.diff.cost_delta <= 0 ? 'delta-good' : 'delta-warn'}>
+                            {msg.diff.cost_delta >= 0 ? '+' : ''}{formatMoney(msg.diff.cost_delta)}
+                          </span>
+                          <span className={msg.diff.watts_delta <= 0 ? 'delta-good' : 'delta-warn'}>
+                            {msg.diff.watts_delta >= 0 ? '+' : ''}{(msg.diff.watts_delta / 1000).toFixed(2)} kW
+                          </span>
+                          <span>{msg.diff.cpu_delta >= 0 ? '+' : ''}{msg.diff.cpu_delta} vCPU</span>
+                          <span>{msg.diff.ram_delta >= 0 ? '+' : ''}{msg.diff.ram_delta} GB</span>
+                        </div>
+                        {msg.diff.issues_after?.length > 0 && (
+                          <small className="diff-warning">
+                            Note: {msg.diff.issues_after[0].message}
+                          </small>
+                        )}
+                        <div className="diff-actions">
+                          {msg.applied ? (
+                            <span className="pill mint"><CheckCircleIcon size={12} /> Applied</span>
+                          ) : msg.discarded ? (
+                            <span className="pill slate">Discarded</span>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                className="primary"
+                                disabled={busy || !msg.proposed_design}
+                                onClick={() => applyCopilotDiff(msg.id)}
+                              >
+                                Apply to Rack
+                              </button>
+                              <button
+                                type="button"
+                                className="secondary"
+                                onClick={() => discardCopilotDiff(msg.id)}
+                              >
+                                Discard
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ))}
+                {copilotBusy && (
+                  <div className="copilot-msg assistant pending">
+                    <span className="spinner dark" /> Validating proposal…
+                  </div>
+                )}
+              </div>
+              <form
+                className="copilot-input-bar"
+                onSubmit={e => { e.preventDefault(); sendCopilot(); }}
+              >
+                <input
+                  type="text"
+                  aria-label="Ask or edit this rack"
+                  placeholder="Ask or edit this rack…"
+                  value={copilotInput}
+                  disabled={copilotBusy || busy}
+                  onChange={e => setCopilotInput(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="primary icon-submit"
+                  disabled={copilotBusy || busy || copilotInput.trim().length < 2}
+                  aria-label="Send copilot message"
+                >
+                  <SendIcon size={14} />
+                </button>
+              </form>
+            </div>
+          ) : (
+          <>
+          <div className="premium-rack-summary">
+            <div className="kv"><span><CpuIcon size={22} /> Capacity</span><strong>{values?.cpu ?? 0} vCPU<br />{values?.ram_gb ?? 0} GB RAM<br />{Number((values?.storage_tb ?? 0).toFixed(2))} TB raw</strong></div>
+            <div className="kv"><span><LayersIcon size={22} /> Cost</span><strong title="Estimated cost for the full design">{formatMoney(totalCost)}</strong></div>
+            <div className="kv"><span><BoltIcon size={22} /> Power (equip.)</span><strong>{rackPowerKw.toFixed(2)} kW</strong></div>
+          </div>
+
           {isAssembling && progress?.phase === 'switching' && (
             <div className="assembly-spotlight switching" aria-live="polite">
               <div className="spotlight-top">
@@ -667,165 +1005,26 @@ export default function RackStudio({
               </div>
             );
           })()}
-          <div className="rack-scroll" ref={viewport}>
-            <div className="cabinet-brand">RACKCRAFT</div>
-            <div
-              className={'cabinet' + (drag ? ' dragging' : '') + (isAssembling ? ' assembling' : '')}
-              style={{ '--rack-units': rackUnits, '--seat-duration': seatDurationCss }}
-            >
-              {Array.from({ length: rackUnits }, (_, index) => rackUnits - index).map((u, index) => {
-                const isTargetU = isAssembling &&
-                  assemblingEntry?.start_u !== null &&
-                  assemblingSpec &&
-                  u >= assemblingEntry.start_u &&
-                  u < assemblingEntry.start_u + assemblingSpec.u;
-                return (
-                  <div
-                    key={u}
-                    data-u={u}
-                    className={'rack-slot' + (isTargetU ? ' target-u' : '')}
-                    style={{ gridRow: index + 1 }}
-                    onDragOver={event => { event.preventDefault(); setHoverU(u); }}
-                    onDrop={event => {
-                      event.preventDefault();
-                      if (drag) {
-                        const targetU = Math.max(1, Math.min(rackUnits - catalog[drag.sku].u + 1, u - catalog[drag.sku].u + 1));
-                        moveOrAdd(drag, targetU);
-                      }
-                      clearDrag();
-                    }}
-                  >
-                    <span>U{String(u).padStart(2, '0')}</span>
-                  </div>
-                );
-              })}
-              {isAssembling && progress?.phase === 'targeting' && assemblingEntry?.start_u !== null && assemblingSpec && (() => {
-                const tStart = assemblingEntry.start_u;
-                const tEnd = tStart + assemblingSpec.u - 1;
-                const tRow = rackUnits - tStart - assemblingSpec.u + 2;
-                return (
-                  <div
-                    className="assembly-target"
-                    style={{ gridRow: `${tRow} / span ${assemblingSpec.u}` }}
-                  >
-                    <span>
-                      Locking U{tStart}{assemblingSpec.u > 1 ? `–U${tEnd}` : ''} · {assemblingSpec.name}
-                    </span>
-                  </div>
-                );
-              })()}
-              {previewU !== null && activeDrag && (
-                <div
-                  className={'drop-preview ' + (invalidDrop ? 'invalid' : '')}
-                  style={{ gridRow: `${firstRow(previewU)} / span ${activeDrag.u}` }}
-                >
-                  <span>
-                    {invalidDrop
-                      ? `Blocked U${previewU}${activeDrag.u > 1 ? `–U${previewU + activeDrag.u - 1}` : ''}`
-                      : `U${previewU}${activeDrag.u > 1 ? `–U${previewU + activeDrag.u - 1}` : ''} · ${activeDrag.u}U`}
-                  </span>
-                </div>
-              )}
-              {rack.items.filter(item => item.start_u !== null && item.start_u >= 1 &&
-                item.start_u + catalog[item.sku].u - 1 <= rackUnits).map(item => {
-                const spec = catalog[item.sku];
-                const isFailed = failedItemId === item.id;
-                const tTier = thermalMode ? thermalTier(spec.watts) : '';
-                return (
-                  <button
-                    type="button"
-                    key={item.id}
-                    ref={progress?.item === item.id ? latestChassis : undefined}
-                    className={
-                      'mounted ' +
-                      (selected === item.id ? 'picked ' : '') +
-                      (progress?.item === item.id ? 'installing ' : '') +
-                      (isFailed ? 'simulated-failure ' : '') +
-                      (thermalMode ? `thermal-${tTier} ` : '')
-                    }
-                    style={{ gridRow: `${rackUnits - item.start_u - spec.u + 2} / span ${spec.u}` }}
-                    title={`${spec.name} · U${item.start_u} · ${spec.watts} W`}
-                    aria-label={'Select ' + spec.name + ' at U' + item.start_u}
-                    onClick={() => setSelected(item.id)}
-                    draggable={!busy}
-                    onDragStart={event => dragStart(event, item)}
-                    onDragEnd={clearDrag}
-                  >
-                    <Chassis spec={spec} />
-                    <span className="mounted-label">
-                      {isFailed ? `FAULT · ${spec.name}` : spec.name}
-                      <em>{thermalMode ? `${spec.watts} W` : `${spec.u}U`}</em>
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-            {drag && previewU !== null && activeDrag && (
-              <div className={'drop-banner ' + (invalidDrop ? 'invalid' : '')} role="status">
-                {invalidDrop
-                  ? `Slot occupied at U${previewU}–U${previewU + activeDrag.u - 1} — keeps last valid layout`
-                  : `↓ Drop to place ${activeDrag.name} at U${previewU}${activeDrag.u > 1 ? `–U${previewU + activeDrag.u - 1}` : ''}`}
-              </div>
+          <section className="premium-assembly" aria-label="Assembly">
+            <div className="kv"><h3>Assembly</h3><span>{assemblyTotal > 0
+              ? `${installedCount} of ${assemblyTotal} installed`
+              : 'No equipment installed'}</span></div>
+            <progress aria-label="Assembly progress" max={assemblyTotal || 1} value={installedCount} />
+            {!busy && (
+              <button className="primary studio-assembly-primary" onClick={() => {
+                if (allBuilt) onFloor();
+                else if (isRackBuilt && nextUnbuilt) onBuild(nextUnbuilt.id);
+                else onBuild(rack.id);
+              }}>
+                {allBuilt ? 'Review placement' : `Assemble ${isRackBuilt && nextUnbuilt ? nextUnbuilt.id : rack.id}`}
+                <ArrowRightIcon size={15} />
+              </button>
             )}
-          </div>
-          {thermalMode && (
-            <div className="thermal-legend">
-              <span><i className="cool" />Cool (&lt;450 W)</span>
-              <span><i className="warm" />Warm (450–850 W)</span>
-              <span><i className="hot" />Hot (&gt;850 W)</span>
-              <strong>{btuHr.toLocaleString()} BTU/hr · {coolingTons} tons</strong>
-            </div>
-          )}
-          <div
-            ref={railRef}
-            className={'rail' + (isAssembling && assemblingEntry?.start_u === null ? ' assembling-0u' : '')}
-          >
-            <span>Cabinet &amp; vertical equipment</span>
-            {rack.items.filter(item => item.start_u === null).length === 0 ? (
-              <small className="muted-note">No enclosure or 0U vertical PDU installed yet.</small>
-            ) : (
-              rack.items.filter(item => item.start_u === null).map(item => (
-                <button
-                  key={item.id}
-                  className={
-                    (selected === item.id ? 'selected ' : '') +
-                    (isAssembling && progress?.item === item.id ? 'installing-0u' : '')
-                  }
-                  onClick={() => setSelected(item.id)}
-                >
-                  {catalog[item.sku].name}
-                </button>
-              ))
-            )}
-          </div>
-        </div>
-
-        <aside className="panel inspector">
-          <div className="inspector-head">
-            <h2>Design inspector</h2>
-            {report && (
-              busy ? (
-                <span className="pill blue">Assembling…</span>
-              ) : !allBuilt && realIssues.length === 0 ? (
-                <span className="pill blue">Building · {completed.length}/{design.racks.length} racks</span>
-              ) : (
-                <span className={'pill ' + (isAllValid ? 'mint' : 'amber')}>
-                  {isAllValid ? 'Valid design' : 'Draft · Review'}
-                </span>
-              )
-            )}
-          </div>
+          </section>
 
           {report && (
             !allBuilt && !busy && realIssues.length === 0 && nextUnbuilt ? (
-              <div className="status-strip info" aria-live="polite">
-                <strong>
-                  {completed.length} of {design.racks.length} racks assembled. Assemble {nextUnbuilt.id} to complete full capacity &amp; N+1 checks.
-                </strong>
-                <button type="button" className="primary" onClick={() => onBuild(nextUnbuilt.id)}>
-                  <PlayIcon size={14} /> Assemble {nextUnbuilt.id} live
-                </button>
-              </div>
+              <p className="studio-check-state" aria-live="polite"><AlertTriangleIcon size={17} /> {unbuiltRacks.length} {unbuiltRacks.length === 1 ? 'rack' : 'racks'} pending assembly</p>
             ) : (
               <div className={'status-strip ' + (isAllValid ? 'ok' : (busy || (!allBuilt && realIssues.length === 0) ? 'info' : 'warn'))} aria-live="polite">
                 <strong>
@@ -834,7 +1033,7 @@ export default function RackStudio({
                   ) : busy ? (
                     'Assembly in progress…'
                   ) : (
-                    <><AlertTriangleIcon size={14} /> Draft requires review before approval.</>
+                    <><AlertTriangleIcon size={17} /> {realIssues.length || allIssues.length} checks to review</>
                   )}
                 </strong>
                 {chips.length > 0 && (
@@ -849,11 +1048,22 @@ export default function RackStudio({
                     disabled={busy || aiFixing}
                     onClick={requestAiFix}
                   >
-                    <SparklesIcon size={14} /> {aiFixing ? 'AI analyzing draft…' : 'Fix Draft with AI'}
+                    {aiFixing ? 'Analyzing draft…' : 'Repair draft automatically'}
                   </button>
                 )}
               </div>
             )
+          )}
+
+          {pendingItems.length > 0 && (
+            <details className="premium-disclosure studio-pending">
+              <summary>Pending equipment ({pendingItems.length})</summary>
+              <ul>
+                {pendingItems.map(item => <li key={item.id}>
+                  <span>U{item.start_u}</span> {catalog[item.sku]?.name}
+                </li>)}
+              </ul>
+            </details>
           )}
 
           {fixError && <div className="warning-box" role="alert">{fixError}</div>}
@@ -861,7 +1071,7 @@ export default function RackStudio({
           {fixPreview && (
             <div className="ai-fix-preview">
               <div className="fix-head">
-                <strong><SparklesIcon size={14} /> AI Proposed Fix</strong>
+                <strong>Proposed repair</strong>
                 <span className={`pill ${fixPreview.valid ? 'mint' : 'amber'}`}>
                   {fixPreview.valid ? 'Valid' : 'Improved'}
                 </span>
@@ -892,6 +1102,8 @@ export default function RackStudio({
             </div>
           )}
 
+          <details className="premium-disclosure premium-check-details">
+            <summary>Capacity and limits</summary>
           <div className="kpi-pair">
             <div className={'kpi-tile ' + (overBudget ? 'warn' : 'ok')}>
               <span className="kpi-label">BUDGET</span>
@@ -950,6 +1162,26 @@ export default function RackStudio({
             })}
           </div>
 
+          </details>
+          <div className="premium-assembly studio-assembly-actions">
+            {!allBuilt && <details className="premium-disclosure">
+              <summary>Assembly options</summary>
+              <div className="actions">
+                {onBuildAll && unbuiltRacks.length > 1 && <button type="button" className="secondary" disabled={busy}
+                  onClick={onBuildAll}>Assemble all</button>}
+                {onQuickFillAll && <button type="button" className="secondary" disabled={busy}
+                  onClick={onQuickFillAll}>Quick-fill all</button>}
+                {!isRackBuilt && installedCount > 0 && <button type="button" className="secondary" disabled={busy}
+                  onClick={() => onFinish(rack.id)}>Mark ready</button>}
+              </div>
+              {setAssemblySpeed && <label className="field">Animation speed
+                <select value={assemblySpeed} onChange={event => setAssemblySpeed(event.target.value)}>
+                  <option value="slow">Slow</option><option value="normal">Normal</option><option value="fast">Fast</option>
+                </select>
+              </label>}
+            </details>}
+          </div>
+
           {picked && (() => {
             const pickedSpec = catalog[picked.sku];
             const role = getRoleInfo(pickedSpec?.category);
@@ -997,8 +1229,18 @@ export default function RackStudio({
             );
           })()}
 
-          <div className="telemetry-block">
-            <h3>Thermal, power &amp; balance</h3>
+          <details className="telemetry-block premium-disclosure">
+            <summary>Power &amp; cooling</summary>
+            <div className="actions studio-tool-actions">
+              <button type="button" className="secondary" aria-pressed={thermalMode}
+                onClick={() => setThermalMode(value => !value)}>
+                <BoltIcon size={14} /> {thermalMode ? 'Hide heatmap' : 'Show heatmap'}
+              </button>
+              <button type="button" className="secondary" disabled={!allServerItems.length}
+                onClick={toggleSimulateLargestFailure}>
+                <ShieldIcon size={14} /> {failedItemId ? 'Restore host' : 'Simulate host failure'}
+              </button>
+            </div>
             <div className="kv"><span>Cooling load</span><strong>{btuHr.toLocaleString()} BTU/hr ({coolingTons} t)</strong></div>
             <div className="kv">
               <span>Switch ports</span>
@@ -1016,7 +1258,19 @@ export default function RackStudio({
                 <AlertTriangleIcon size={13} /> Heavy gear above U20 ({heavyHighItems.map(i => catalog[i.sku].name.split(' · ')[0]).join(', ')}). Consider mounting lower for stability.
               </div>
             )}
-          </div>
+          </details>
+
+          <details className="premium-disclosure">
+            <summary>Rack edits</summary>
+            <div className="actions studio-tool-actions">
+              {onUndoEdit && <button type="button" className="secondary" onClick={onUndoEdit} disabled={busy || !canUndoEdit}>
+                <UndoIcon size={15} /> Undo
+              </button>}
+              {onClearRack && <button type="button" className="secondary" onClick={() => onClearRack(rack.id)} disabled={busy || !rack.items.length}>
+                <TrashIcon size={15} /> Clear rack
+              </button>}
+            </div>
+          </details>
 
           {realWarnings.length > 0 && (
             <div className="warning-box" aria-live="polite">
@@ -1026,8 +1280,8 @@ export default function RackStudio({
             </div>
           )}
 
-          <div className="installed-list">
-            <h3>Installed equipment ({installedSorted.length})</h3>
+          <details className="installed-list premium-disclosure">
+            <summary>Installed equipment ({installedSorted.length})</summary>
             {!installedSorted.length ? (
               <p className="muted-note">No equipment installed yet. Click Assemble live or Quick-fill all above.</p>
             ) : (
@@ -1053,7 +1307,9 @@ export default function RackStudio({
                 })}
               </ul>
             )}
-          </div>
+          </details>
+          </>
+          )}
         </aside>
       </div>
     </section>

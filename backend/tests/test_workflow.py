@@ -212,9 +212,12 @@ class RackCraftWorkflowTest(unittest.TestCase):
                 return {"racks": [[{"sku": "rc-c32", "quantity": 1}], [{"sku": "rc-c32", "quantity": 1}]]}, 120
             return {"racks": [[{"sku": "rc-c48", "quantity": 3}], [{"sku": "rc-c48", "quantity": 3}]]}, 150
 
-        with patch.object(Provider, "propose_chassis", new=fake_propose_chassis):
-            req = Requirements(**self.requirements)
-            result = asyncio.run(generate_designs(req, retries=2, provider=Provider("ollama", "test-model", "http://127.0.0.1:11534/v1")))
+        with tempfile.TemporaryDirectory() as directory:
+            db = str(Path(directory) / "repair.sqlite3")
+            with patch.dict(os.environ, {"RACKCRAFT_PROJECT_DB": db}), \
+                 patch.object(Provider, "propose_chassis", new=fake_propose_chassis):
+                req = Requirements(**self.requirements)
+                result = asyncio.run(generate_designs(req, retries=2, provider=Provider("ollama", "test-model", "http://127.0.0.1:11534/v1")))
         self.assertGreaterEqual(len(captured_payloads), 2)
         retry_payload = captured_payloads[1]
         self.assertNotIn("starter_configuration", retry_payload)
@@ -405,3 +408,238 @@ class RackCraftWorkflowTest(unittest.TestCase):
         self.assertEqual(len(data["options"]), 3)
         self.assertTrue(all(opt["valid"] for opt in data["options"]))
         self.assertTrue(data["warning"])
+
+    def test_rack_copilot_explain_and_validated_edit(self):
+        from backend.llm import copilot_design
+        from backend.design import size
+
+        req = Requirements(**self.requirements)
+        _, base_design, _ = size(req)[1]
+
+        with patch("backend.llm.Provider.configured", return_value=Provider("rule-based", "rule-based")):
+            explain_res = self.client.post("/api/designs/copilot", json={
+                "requirements": self.requirements,
+                "design": base_design.model_dump(),
+                "instruction": "Explain this build and N+1 survival",
+            })
+            self.assertEqual(explain_res.status_code, 200, explain_res.text)
+            explain = explain_res.json()
+            self.assertEqual(explain["mode"], "answer")
+            self.assertIn("vCPU", explain["reply"])
+            self.assertIn("N+1", explain["reply"])
+
+            gpu_res = self.client.post("/api/designs/copilot", json={
+                "requirements": self.requirements,
+                "design": base_design.model_dump(),
+                "instruction": "Add a GPU node",
+            })
+            self.assertEqual(gpu_res.status_code, 200, gpu_res.text)
+            gpu = gpu_res.json()
+            self.assertEqual(gpu["mode"], "edit")
+            self.assertTrue(gpu["diff"]["changes"])
+            self.assertGreater(gpu["diff"]["cost_delta"], 0)
+            self.assertEqual(gpu["proposed_requirements"]["cabinet_sku"], "rc-cab")
+
+            cheap_res = self.client.post("/api/designs/copilot", json={
+                "requirements": self.requirements,
+                "design": gpu["proposed_design"],
+                "instruction": "Make it $15k cheaper",
+            })
+            self.assertEqual(cheap_res.status_code, 200, cheap_res.text)
+            cheap = cheap_res.json()
+            self.assertEqual(cheap["mode"], "edit")
+            self.assertLess(cheap["diff"]["cost_delta"], 0)
+            self.assertTrue(cheap["diff"]["valid_after"])
+
+    def test_cross_project_floor_allocation_locking(self):
+        from backend.design import size
+
+        req = Requirements(**self.requirements)
+        _, base_design, base_report = size(req)[1]
+        planned = base_design.model_dump()
+        report = base_report.model_dump()
+        pos = next(item["externalCode"] for item in read_floor()["objects"]
+                   if item["kind"] == "rack" and item["status"] == "available")
+
+        with tempfile.TemporaryDirectory() as directory:
+            db = str(Path(directory) / "alloc.sqlite3")
+            with patch.dict(os.environ, {"RACKCRAFT_PROJECT_DB": db}):
+                state_a = {
+                    "requirements": {**self.requirements, "project": "Customer A"},
+                    "selected": {"name": "Balanced", "design": planned, "report": report, "valid": True},
+                    "design": planned,
+                    "report": report,
+                    "confirmed": {"Rack 1": pos},
+                    "completed": ["Rack 1", "Rack 2"],
+                }
+                created_a = self.client.post("/api/projects", json=state_a)
+                self.assertEqual(created_a.status_code, 201, created_a.text)
+                pid_a = created_a.json()["id"]
+
+                # Project B cannot reserve the same slot
+                state_b = {**state_a, "requirements": {**self.requirements, "project": "Customer B"}}
+                conflict = self.client.post("/api/projects", json=state_b)
+                self.assertEqual(conflict.status_code, 409)
+                self.assertIn("Customer A", conflict.json()["detail"])
+
+                # Floor API marks it reserved for everyone except Project A
+                floor_all = self.client.get("/api/floor").json()
+                slot_obj = next(o for o in floor_all["objects"] if o["externalCode"] == pos)
+                self.assertEqual(slot_obj["status"], "reserved")
+
+                floor_self = self.client.get(f"/api/floor?exclude_project_id={pid_a}").json()
+                slot_self = next(o for o in floor_self["objects"] if o["externalCode"] == pos)
+                self.assertEqual(slot_self["status"], "available")
+
+                # Deleting Project A releases the slot
+                self.assertEqual(self.client.delete(f"/api/projects/{pid_a}").status_code, 200)
+                floor_after = self.client.get("/api/floor").json()
+                slot_after = next(o for o in floor_after["objects"] if o["externalCode"] == pos)
+                self.assertEqual(slot_after["status"], "available")
+
+    def test_in_app_site_evidence_crud_verifies_placement(self):
+        pos = next(item["externalCode"] for item in read_floor()["objects"]
+                   if item["kind"] == "rack" and item["status"] == "available")
+        with tempfile.TemporaryDirectory() as directory:
+            db = str(Path(directory) / "ev.sqlite3")
+            with patch.dict(os.environ, {"RACKCRAFT_PROJECT_DB": db}):
+                save = self.client.put(f"/api/floor/evidence/{pos}", json={
+                    "power_kw": 8.0, "cooling_kw": 8.0, "network_ports": 24,
+                    "mounting_depth_m": 0.9, "available_ru": 42, "source": "DC Ops Q4 Survey",
+                })
+                self.assertEqual(save.status_code, 200, save.text)
+                options = self.client.post("/api/floor/positions", json={
+                    "racks": [dict(rack_id="Rack 1", width_m=0.6, depth_m=1.0, height_m=1.991,
+                                   equipment_depth_m=0.75, required_u=42, power_kw=3, cooling_kw=3, network_ports=4)],
+                    "confirmed_positions": {"Rack 1": pos},
+                }).json()
+                self.assertTrue(options)
+                self.assertEqual(options[0]["status"], "verified")
+                self.assertEqual(self.client.delete(f"/api/floor/evidence/{pos}").status_code, 200)
+
+    def test_llm_response_cache_hit(self):
+        calls = 0
+
+        async def fake_propose(self_provider, client, payload):
+            nonlocal calls
+            calls += 1
+            return {"racks": [[{"sku": "rc-c48", "quantity": 3}], [{"sku": "rc-c48", "quantity": 3}]]}, 180
+
+        with tempfile.TemporaryDirectory() as directory:
+            db = str(Path(directory) / "cache.sqlite3")
+            provider = Provider("groq", "cache-test-model", "https://api.groq.com/openai/v1", "real-like-key")
+            with patch.dict(os.environ, {"RACKCRAFT_PROJECT_DB": db}), \
+                 patch.object(Provider, "propose_chassis_openai", new=fake_propose):
+                req = Requirements(**self.requirements)
+                first = asyncio.run(generate_designs(req, retries=1, provider=provider))
+                self.assertFalse(first["cached"])
+                first_calls = calls
+                self.assertGreater(first_calls, 0)
+                second = asyncio.run(generate_designs(req, retries=1, provider=provider))
+                self.assertTrue(second["cached"])
+                self.assertEqual(calls, first_calls)
+
+    def test_storage_only_and_coupled_compute_storage_optimal_sizing(self):
+        from backend.design import size
+
+        cases = [
+            ("1R storage-only 200TB", dict(rack_count=1, budget_usd=60000, rack_power_kw=7, n_plus_one=True,
+                                           totals=dict(cpu=32, ram_gb=128, storage_tb=200)), 55000),
+            ("1R coupled 100TB", dict(rack_count=1, budget_usd=45000, rack_power_kw=7, n_plus_one=True,
+                                      totals=dict(cpu=48, ram_gb=256, storage_tb=100)), 40000),
+            ("2R coupled 250TB", dict(rack_count=2, budget_usd=80000, rack_power_kw=7, n_plus_one=True,
+                                      totals=dict(cpu=96, ram_gb=512, storage_tb=250)), 76000),
+            ("1R no-N+1 48TB", dict(rack_count=1, budget_usd=25000, rack_power_kw=7, n_plus_one=False,
+                                    totals=dict(cpu=64, ram_gb=256, storage_tb=48)), 24000),
+        ]
+        for label, kw, max_expected in cases:
+            with self.subTest(label=label):
+                req = Requirements(project=label, cabinet_sku="apc-er6202", **kw)
+                name, _, report = size(req)[0]
+                self.assertTrue(report.valid, f"{label} ({name}) failed: {[i.message for i in report.issues]}")
+                self.assertLessEqual(report.totals.cost, max_expected)
+
+    def test_ups_uses_selected_switch_watts_not_hardcoded_n48(self):
+        from backend.design import pack_devices
+
+        # 6x hpe-dl360-48 = 6 * 700 = 4200 W + 1x rc-n24 (170 W) = 4370 W <= 4500 W (rc-u6)
+        # Old buggy code used rc-n48 (400 W) => 4600 W > 4500 W => unnecessarily chose eaton-9px-11!
+        req = Requirements(
+            project="UPS switch watt check",
+            rack_count=1,
+            cabinet_sku="apc-er6202",
+            budget_usd=100000,
+            rack_power_kw=7,
+            ups=True,
+            dual_network=False,
+            totals=dict(cpu=192, ram_gb=1024, storage_tb=24),
+        )
+        design = pack_devices(req, [["hpe-dl360-48"] * 6])
+        skus = {item.sku for item in design.racks[0].items}
+        self.assertIn("rc-n24", skus)
+        self.assertIn("rc-u6", skus)
+        self.assertNotIn("eaton-9px-11", skus)
+
+    def test_infeasible_budget_does_not_explode_and_reports_guidance(self):
+        from backend.design import budget_guidance, size
+
+        req = Requirements(
+            project="Tight 2R storage",
+            rack_count=2,
+            cabinet_sku="apc-er6202",
+            budget_usd=40000,
+            rack_power_kw=7,
+            n_plus_one=True,
+            totals=dict(cpu=96, ram_gb=512, storage_tb=250),
+        )
+        options = size(req)
+        min_cost = min(r.totals.cost for _, _, r in options)
+        for name, _, report in options:
+            # Must stay close to minimum feasible cost, never jumping to 2x+ budget
+            self.assertLessEqual(report.totals.cost, min_cost * 1.35, f"{name} exploded to ${report.totals.cost:,}")
+
+        guidance = budget_guidance(req, options)
+        self.assertFalse(guidance["feasible"])
+        self.assertEqual(guidance["min_feasible_cost"], min_cost)
+        self.assertEqual(guidance["shortfall_usd"], min_cost - 40000)
+        self.assertGreaterEqual(guidance["recommended_budget_usd"], min_cost)
+
+        resp = self.client.post("/api/requirements/estimate", json=req.model_dump())
+        self.assertEqual(resp.status_code, 200, resp.text)
+        body = resp.json()
+        self.assertFalse(body["feasible"])
+        self.assertEqual(body["min_feasible_cost"], min_cost)
+
+    def test_brief_parser_auto_estimates_missing_budget_and_keeps_explicit(self):
+        from backend.design import size
+        from backend.llm import parse_requirements_prompt
+
+        no_budget = asyncio.run(parse_requirements_prompt(
+            "4-rack database cluster with 512 vCPU, 2 TB RAM, 200 TB storage, dual switches",
+            provider=Provider("rule-based", "rule-based"),
+        ))
+        req = Requirements.model_validate(no_budget["requirements"])
+        self.assertGreater(req.budget_usd, 115000)
+        self.assertTrue(size(req)[0][2].valid, f"Auto-budget ${req.budget_usd:,.0f} was still insufficient!")
+
+        explicit = asyncio.run(parse_requirements_prompt(
+            "2-rack cluster with 192 vCPU, 768 GB RAM, 24 TB storage under $100k",
+            provider=Provider("rule-based", "rule-based"),
+        ))
+        self.assertEqual(explicit["requirements"]["budget_usd"], 100000)
+
+    def test_llm_over_budget_proposal_falls_back_to_valid_deterministic(self):
+        async def fake_over_budget(self_provider, client, payload):
+            # Propose way too many expensive nodes so every attempt exceeds budget
+            return {"racks": [[{"sku": "rc-c96", "quantity": 6}], [{"sku": "rc-c96", "quantity": 6}]]}, 210
+
+        provider = Provider("groq", "test-model", "https://api.groq.com/openai/v1", "test-key")
+        with patch.object(Provider, "propose_chassis_openai", new=fake_over_budget):
+            req = Requirements(**self.requirements, budget_usd=115000)
+            result = asyncio.run(generate_designs(req, retries=1, provider=provider))
+        self.assertTrue(result["warning"])
+        self.assertIn("budget or constraint", result["warning"].lower())
+        for opt in result["options"]:
+            self.assertEqual(opt["source"], "rule-based fallback")
+            self.assertTrue(opt["valid"])
+            self.assertTrue(opt["repair_trace"])
