@@ -31,11 +31,11 @@ export default function GuideDrawer({ open, onClose }) {
             <div className="guide-cards">
               <div className="guide-mini-card">
                 <strong>Power / Colocation Intake</strong>
-                <p>Use when a customer asks for total power (e.g., <em>20 kW</em>), rack count, or partial rack units (e.g., <em>12U</em>). RackCraft splits power under your kW/rack cap and highlights exact STDC floor positions.</p>
+                <p>Use when a customer asks for total power (e.g., <em>20 kW</em>), rack count, or partial rack units (e.g., <em>12U</em>). RackCraft splits power under your kW/rack cap and highlights exact data center floor positions.</p>
               </div>
               <div className="guide-mini-card">
                 <strong>Turnkey Hardware Build</strong>
-                <p>Use when a customer needs servers sized, compared, assembled into a 42U rack, placed on the STDC floor, and exported as a priced Bill of Materials.</p>
+                <p>Use when a customer needs servers sized, compared, assembled into a 42U rack, placed on the data center floor, and exported as a priced Bill of Materials.</p>
               </div>
             </div>
           </section>
@@ -57,11 +57,11 @@ export default function GuideDrawer({ open, onClose }) {
           </section>
 
           <section className="guide-section">
-            <h3><MapPinIcon size={15} /> 3. How STDC Floor Locations Are Chosen</h3>
+            <h3><MapPinIcon size={15} /> 3. How Data Center Locations Are Chosen</h3>
             <ol className="guide-list">
               <li><strong>Inventory filter:</strong> Only <code>available</code> empty spaces or cabinets are considered; operational and reserved racks are excluded.</li>
               <li><strong>Physical fit:</strong> Footprint width/depth (e.g., <code>1,000 mm</code> cabinet inside a <code>1,050 mm</code> slot) and mounting depth are checked.</li>
-              <li><strong>Utility verification:</strong> Power, cooling, and port headroom are checked if facility evidence is loaded—otherwise flagged for STDC sign-off.</li>
+              <li><strong>Utility verification:</strong> Power, cooling, and port headroom are checked if facility evidence is loaded—otherwise flagged for data center facilities sign-off.</li>
               <li><strong>Grouping &amp; spread:</strong> Racks are grouped in the same POD with minimum distance between them to keep cabling short.</li>
             </ol>
             <div className="guide-color-legend">
@@ -80,7 +80,7 @@ export default function GuideDrawer({ open, onClose }) {
               </div>
               <div className="guide-mini-card">
                 <strong><CheckCircleIcon size={13} /> Python Engine</strong>
-                <p>Guarantees exact math: sums watts/USD/U-slots, enforces N+1 single-server failure survival, and ranks physical STDC floor fits.</p>
+                <p>Guarantees exact math: sums watts/USD/U-slots, enforces N+1 single-server failure survival, and ranks physical data center floor fits.</p>
               </div>
             </div>
           </section>

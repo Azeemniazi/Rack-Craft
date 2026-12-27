@@ -1,0 +1,130 @@
+{
+  "demand": {
+    "cpu": 192,
+    "ram_gb": 768,
+    "storage_tb": 24.0
+  },
+  "rackUnits": 42,
+  "rackPowerKw": 9,
+  "budgetUsd": 115000,
+  "options": [
+    {
+      "name": "Lowest cost",
+      "cost": 52500,
+      "cpu": 224,
+      "watts": 3420
+    },
+    {
+      "name": "Balanced",
+      "cost": 56100,
+      "cpu": 240,
+      "watts": 3440
+    },
+    {
+      "name": "Most headroom",
+      "cost": 114600,
+      "cpu": 512,
+      "watts": 6620
+    }
+  ],
+  "balanced": {
+    "racks": [
+      {
+        "id": "Rack 1",
+        "items": [
+          {
+            "id": "Rack 1-2",
+            "sku": "rc-c48",
+            "start_u": 1
+          },
+          {
+            "id": "Rack 1-3",
+            "sku": "rc-c48",
+            "start_u": 3
+          },
+          {
+            "id": "Rack 1-4",
+            "sku": "rc-c48",
+            "start_u": 5
+          },
+          {
+            "id": "Rack 1-5",
+            "sku": "rc-n24",
+            "start_u": 42
+          }
+        ]
+      },
+      {
+        "id": "Rack 2",
+        "items": [
+          {
+            "id": "Rack 2-2",
+            "sku": "rc-c48",
+            "start_u": 1
+          },
+          {
+            "id": "Rack 2-3",
+            "sku": "rc-c48",
+            "start_u": 3
+          },
+          {
+            "id": "Rack 2-4",
+            "sku": "rc-n24",
+            "start_u": 42
+          }
+        ]
+      }
+    ],
+    "cost": 56100,
+    "watts": 3440
+  },
+  "catalog": {
+    "rc-c48": {
+      "u": 2,
+      "name": "Dell PowerEdge R760xs \u00b7 48-core",
+      "category": "compute",
+      "watts": 620
+    },
+    "rc-n24": {
+      "u": 1,
+      "name": "Arista 7050SX3-24YC4C",
+      "category": "network",
+      "watts": 170
+    }
+  },
+  "placements": [
+    {
+      "rack": "Rack 1",
+      "position": "POD-01-R16",
+      "label": "Rack 16",
+      "action": "use_existing_cabinet"
+    },
+    {
+      "rack": "Rack 2",
+      "position": "POD-02-FREE-01",
+      "label": "Available Rack Space",
+      "action": "place_cabinet"
+    }
+  ],
+  "benchmark": {
+    "cases": 40,
+    "model": "qwen2.5:3b-instruct",
+    "methods": [
+      {
+        "name": "Rule-based sizing",
+        "passes": 40,
+        "percent": 100.0
+      },
+      {
+        "name": "Single model attempt",
+        "passes": 11,
+        "percent": 27.5
+      },
+      {
+        "name": "Validated model + repair",
+        "passes": 21,
+        "percent": 52.5
+      }
+    ]
+  }
+}

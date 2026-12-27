@@ -149,7 +149,7 @@ def _sync_allocations(
     owner_title: str,
     confirmed: dict[str, str],
 ) -> None:
-    """Atomically reserve confirmed STDC positions for this owner, preventing double-booking."""
+    """Atomically reserve confirmed data center positions for this owner, preventing double-booking."""
     connection.execute(
         "DELETE FROM floor_allocations WHERE owner_kind = ? AND owner_id = ?",
         (owner_kind, owner_id),
@@ -164,7 +164,7 @@ def _sync_allocations(
         ).fetchone()
         if existing and not (existing["owner_kind"] == owner_kind and existing["owner_id"] == owner_id):
             raise ProjectConflict(
-                f"STDC position {position_id} is already reserved by '{existing['owner_title']}'."
+                f"Data center position {position_id} is already reserved by '{existing['owner_title']}'."
             )
     for rack_id, position_id in confirmed.items():
         connection.execute(
@@ -229,7 +229,7 @@ def upsert_site_evidence(position_id: str, record: dict) -> dict:
                 record.get("network_ports"),
                 record.get("mounting_depth_m"),
                 record.get("available_ru"),
-                record.get("source") or "STDC Site Survey",
+                record.get("source") or "Data Center Site Survey",
                 now,
             ),
         )
@@ -254,7 +254,7 @@ def bulk_upsert_site_evidence(records: dict[str, dict], source: str) -> int:
                     record.get("network_ports"),
                     record.get("mounting_depth_m"),
                     record.get("available_ru"),
-                    source or "STDC Site Survey",
+                    source or "Data Center Site Survey",
                     now,
                 ),
             )

@@ -19,6 +19,7 @@ import {
   ExternalLinkIcon,
   FolderIcon,
   LayersIcon,
+  PlayIcon,
   PlusIcon,
   PrinterIcon,
   ServerIcon,
@@ -36,7 +37,7 @@ const PROJECT_NAV = [
   { id: 'intake', label: 'Intake', icon: SlidersIcon },
   { id: 'compare', label: 'Compare', icon: BarChartIcon },
   { id: 'studio', label: 'Rack Studio', icon: ServerIcon },
-  { id: 'floor', label: 'STDC Floor', icon: LayersIcon },
+  { id: 'floor', label: 'Data Center', icon: LayersIcon },
   { id: 'bom', label: 'Proposal', icon: PrinterIcon },
 ];
 
@@ -461,6 +462,18 @@ function App() {
     generate(engine, nextRequirements);
   }
 
+  function applyRequirementPatchAndGenerate(patch) {
+    if (!patch) return;
+    const base = configuration || requirements;
+    const nextRequirements = {
+      ...base,
+      ...patch,
+      totals: patch.totals ? { ...base.totals, ...patch.totals } : base.totals,
+    };
+    setRequirements(nextRequirements);
+    generate(engine, nextRequirements);
+  }
+
   function selectOption(candidate) {
     const empty = { racks: candidate.design.racks.map(rack => ({ id: rack.id, items: [] })) };
     setOption(candidate);
@@ -863,6 +876,7 @@ function App() {
           ))}
         </nav>
         <nav className="premium-nav premium-utilities" aria-label="Resources">
+          <a className="story-entry" href="/story/"><PlayIcon size={17} /> <span>Presentation</span></a>
           <button type="button" disabled={busy} aria-current={tab === 'catalog' ? 'page' : undefined} onClick={() => navigate('catalog')}><DatabaseIcon size={17} /> <span>Catalogue</span></button>
           <button type="button" disabled={busy} aria-current={tab === 'evaluation' ? 'page' : undefined} onClick={() => navigate('evaluation')}><BarChartIcon size={17} /> <span>Benchmarks</span></button>
           <button type="button" onClick={() => setGuideOpen(true)}><span aria-hidden="true" className="premium-help">?</span> <span>Guide</span></button>
@@ -939,6 +953,7 @@ function App() {
             catalog={catalog}
             onSelect={selectOption}
             onAdjustBudget={adjustBudgetAndGenerate}
+            onApplyAdvisoryPatch={applyRequirementPatchAndGenerate}
           />
         )}
 

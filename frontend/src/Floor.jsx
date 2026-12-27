@@ -29,7 +29,7 @@ export default function Floor({
   const [surveyRecords, setSurveyRecords] = useState({});
   const [surveyPos, setSurveyPos] = useState('');
   const [surveyForm, setSurveyForm] = useState({
-    power_kw: 7, cooling_kw: 7, network_ports: 48, mounting_depth_m: 0.9, available_ru: 42, source: 'STDC Site Survey',
+    power_kw: 7, cooling_kw: 7, network_ports: 48, mounting_depth_m: 0.9, available_ru: 42, source: 'Data Center Site Survey',
   });
   const [surveyBusy, setSurveyBusy] = useState(false);
   const [surveyMsg, setSurveyMsg] = useState('');
@@ -186,7 +186,7 @@ export default function Floor({
           network_ports: rec.network_ports ?? 48,
           mounting_depth_m: rec.mounting_depth_m ?? 0.9,
           available_ru: rec.available_ru ?? 42,
-          source: rec.source || 'STDC Site Survey',
+          source: rec.source || 'Data Center Site Survey',
         });
       }
     } catch {
@@ -206,7 +206,7 @@ export default function Floor({
         network_ports: Number(surveyForm.network_ports),
         mounting_depth_m: Number(surveyForm.mounting_depth_m),
         available_ru: Number(surveyForm.available_ru),
-        source: surveyForm.source.trim() || 'STDC Site Survey',
+        source: surveyForm.source.trim() || 'Data Center Site Survey',
       });
       const data = await read('/floor/evidence');
       setSurveyRecords(data.positions || {});
@@ -236,7 +236,7 @@ export default function Floor({
         };
       }
       await read('/floor/evidence/bulk', {
-        source: surveyForm.source.trim() || 'STDC Site Survey',
+        source: surveyForm.source.trim() || 'Data Center Site Survey',
         positions: positionsPayload,
       });
       const data = await read('/floor/evidence');
@@ -315,7 +315,7 @@ export default function Floor({
     <section className="floor-workspace fade-in">
       <div className="page-heading studio-heading">
         <div>
-          <h1>STDC First Floor</h1>
+          <h1>Data Center First Floor</h1>
           <p>
             Main POD Hall
             {floor.evidence_source && <> · Evidence: {floor.evidence_source}</>}
@@ -338,7 +338,7 @@ export default function Floor({
               <SearchIcon size={15} />
               <input
                 type="search"
-                aria-label="Search the STDC hall"
+                aria-label="Search the data center hall"
                 placeholder="Search cabinet ID, label, or pod…"
                 value={query}
                 onChange={event => setQuery(event.target.value)}
@@ -425,7 +425,7 @@ export default function Floor({
                 />
               </Hall3DBoundary>
             ) : (
-              <div className="floor-map" style={{ aspectRatio: width / depth }} aria-label="STDC first floor layout">
+              <div className="floor-map" style={{ aspectRatio: width / depth }} aria-label="Data center first floor layout">
                 {floor.objects.map(obj => {
                   const id = obj.externalCode;
                   const isPlaced = Boolean(placed[id]);
@@ -595,7 +595,7 @@ export default function Floor({
             </div>
           )}
 
-          {status === 'loading' && <p role="status" className="muted-note" style={{ marginTop: '10px' }}>Checking STDC floor positions…</p>}
+          {status === 'loading' && <p role="status" className="muted-note" style={{ marginTop: '10px' }}>Checking data center floor positions…</p>}
           {confirmationError && <div className="warning-box" role="alert">{confirmationError}</div>}
           {status === 'error' && (
             <div className="warning-box">
@@ -709,7 +709,7 @@ export default function Floor({
             <div className="inspector-head">
               <div>
                 <h2>Facilities Site Survey</h2>
-                <p className="section-sub">Record verified power, cooling, ports, and rack depth per STDC position.</p>
+                <p className="section-sub">Record verified power, cooling, ports, and rack depth per data center position.</p>
               </div>
               <button type="button" className="icon-button" aria-label="Close site survey" onClick={() => setSurveyOpen(false)}>
                 <XIcon size={15} />
@@ -717,7 +717,7 @@ export default function Floor({
             </div>
             <form onSubmit={saveSurveyRecord} className="survey-form">
               <div className="survey-row">
-                <label className="field"><span>STDC Position</span>
+                <label className="field"><span>Data Center Position</span>
                   <select value={surveyPos} onChange={e => setSurveyPos(e.target.value)} required>
                     <option value="">Select position…</option>
                     {floor.objects.filter(o => ['rack', 'rack_space'].includes(o.kind)).map(o => (

@@ -129,7 +129,7 @@ def _extract_regex(text: str, site_max_kw: float) -> ExtractedCustomerNeed:
             dual_power=dual_power,
             preferred_pod=preferred_pod,
             max_kw_per_rack_override=cap_override,
-            ai_rationale=f"Customer requested partial rack-unit colocation ({u_val}U) rather than a full cabinet; matching STDC racks with contiguous free U and power headroom.",
+            ai_rationale=f"Customer requested partial rack-unit colocation ({u_val}U) rather than a full cabinet; matching data center racks with contiguous free U and power headroom.",
         )
 
     title = (
@@ -212,7 +212,12 @@ async def _extract_with_llm(text: str, site_max_kw: float, provider: Provider) -
         raw["network_ports"] = 4
     if raw.get("dual_power") is None:
         raw["dual_power"] = True
-    return ExtractedCustomerNeed.model_validate(raw)
+    extracted = ExtractedCustomerNeed.model_validate(raw)
+    if extracted.requested_racks is None and extracted.request_type == "dedicated_racks":
+        regex_racks = _extract_regex(text, site_max_kw).requested_racks
+        if regex_racks is not None:
+            extracted = extracted.model_copy(update={"requested_racks": regex_racks})
+    return extracted
 
 
 def _split_power_even(total_kw: float, rack_count: int) -> list[float]:
@@ -353,7 +358,7 @@ def _build_dedicated_plans(
 
 
 def _estimated_shared_profile(external_code: str, cap_kw: float) -> tuple[list[dict], int, int, float]:
-    """Deterministic illustrative occupancy for operational STDC racks (clearly labeled estimate)."""
+    """Deterministic illustrative occupancy for operational data center racks (clearly labeled estimate)."""
     digest = int(hashlib.sha256(external_code.encode("utf-8")).hexdigest()[:8], 16)
     bucket = digest % 5
     if bucket == 0:
@@ -484,14 +489,14 @@ def _build_ru_recommendations(
         item.pop("_sort", None)
     if selected and not any(s["verified"] for s in selected):
         warnings.append(
-            "Shared-rack free U and kW values are planning estimates from the STDC snapshot. "
-            "Verify exact U-slot availability and breaker headroom with STDC facilities before reserving."
+            "Shared-rack free U and kW values are planning estimates from the data center snapshot. "
+            "Verify exact U-slot availability and breaker headroom with data center facilities before reserving."
         )
     return selected, warnings, req_u, round(req_kw, 2)
 
 
 async def analyze_customer_request(inp: CustomerRequestInput) -> dict:
-    """Classify a plain-English customer request and produce STDC-grounded placement options."""
+    """Classify a plain-English customer request and produce data-center-grounded placement options."""
     try:
         provider = Provider.configured()
     except ValueError:

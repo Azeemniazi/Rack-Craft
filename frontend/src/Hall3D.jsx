@@ -1,5 +1,5 @@
 import React, { useMemo } from 'react';
-import { RackHall3D } from './stdc/RackHall3D';
+import { RackHall3D } from './datacenter/RackHall3D';
 
 export default function Hall3D({
   floor,
@@ -44,8 +44,8 @@ export default function Hall3D({
   const eligible = twin.objects.filter(object => object.status === 'available').map(object => object.id);
 
   return (
-    <div className="stdc-scene">
-      <div className="hall-3d" aria-label="Interactive 3D model of the STDC first floor">
+    <div className="dc-scene">
+      <div className="hall-3d" aria-label="Interactive 3D model of the data center first floor">
         <RackHall3D
           twin={twin}
           mode="overview"

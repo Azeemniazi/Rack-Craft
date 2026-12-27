@@ -1,4 +1,4 @@
-"""Project the STDC first-floor layout into RackCraft's floor data contract."""
+"""Project the data center first-floor layout into RackCraft's floor data contract."""
 
 import argparse
 import json
@@ -8,9 +8,9 @@ from pathlib import Path
 def import_layout(source: Path, output: Path) -> None:
     layout = json.loads(source.read_text(encoding="utf-8-sig"))
     if (layout["center"]["code"], layout["floor"]["code"], layout["room"]["code"]) != (
-        "STDC", "F-1", "MAIN-POD-HALL"
+        "DC-01", "F-1", "MAIN-POD-HALL"
     ):
-        raise ValueError("Expected the STDC first-floor Main POD Hall layout")
+        raise ValueError("Expected the data center first-floor Main POD Hall layout")
 
     fields = (
         "externalCode", "label", "kind", "podCode", "rowCode", "sequence",
@@ -26,7 +26,7 @@ def import_layout(source: Path, output: Path) -> None:
         raise ValueError("Floor layout contains duplicate object identifiers")
 
     data = {
-        "source": "STDC workbook-derived layout",
+        "source": "Data center workbook-derived layout",
         "snapshot": True,
         "center": layout["center"],
         "floor": layout["floor"],
@@ -41,10 +41,10 @@ def import_layout(source: Path, output: Path) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", type=Path, required=True, help="Path to stdc-layout.json")
+    parser.add_argument("--source", type=Path, required=True, help="Path to datacenter-layout.json")
     parser.add_argument(
         "--output", type=Path,
-        default=Path(__file__).resolve().parents[1] / "data" / "stdc-floor.json",
+        default=Path(__file__).resolve().parents[1] / "data" / "datacenter-floor.json",
     )
     args = parser.parse_args()
     import_layout(args.source, args.output)

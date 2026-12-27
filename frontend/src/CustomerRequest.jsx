@@ -24,7 +24,7 @@ import {
 const EXAMPLE_REQUESTS = [
   {
     label: '20 kW Power (7 kW/rack cap)',
-    text: 'Customer needs 20 kW total power in STDC; divide across racks under our 7 kW max power per rack limit with dual A/B feeds.',
+    text: 'Customer needs 20 kW total power in our data center; divide across racks under our 7 kW max power per rack limit with dual A/B feeds.',
   },
   {
     label: '12U Shared Colocation',
@@ -36,7 +36,7 @@ const EXAMPLE_REQUESTS = [
   },
   {
     label: 'Turnkey 2-Rack Cluster',
-    text: 'Customer needs 256 vCPU, 1 TB RAM, 40 TB storage turnkey servers and STDC hosting under $150k with N+1.',
+    text: 'Customer needs 256 vCPU, 1 TB RAM, 40 TB storage turnkey servers and data center hosting under $150k with N+1.',
   },
 ];
 
@@ -120,7 +120,7 @@ function FloorHighlightPanel({
     <div className="panel floor-canvas intake-floor">
       <div className="hall-toolbar">
         <strong className="intake-hall-title">
-          <MapPinIcon size={15} /> STDC First Floor — {Object.keys(placed).length ? 'Confirmed & Suggested' : Object.keys(suggestions).length ? 'Suggested Slots' : 'Live Hall Overview'}
+          <MapPinIcon size={15} /> Data Center First Floor — {Object.keys(placed).length ? 'Confirmed & Suggested' : Object.keys(suggestions).length ? 'Suggested Slots' : 'Live Hall Overview'}
         </strong>
         <div className="actions" style={{ marginLeft: 'auto' }}>
           <div className="segment">
@@ -159,7 +159,7 @@ function FloorHighlightPanel({
             />
           </Hall3DBoundary>
         ) : (
-          <div className="floor-map" style={{ aspectRatio: width / depth }} aria-label="STDC first floor suggested placement">
+          <div className="floor-map" style={{ aspectRatio: width / depth }} aria-label="Data center first floor suggested placement">
             {floor.objects.map(obj => {
               const id = obj.externalCode;
               const isPlaced = Boolean(placed[id]);
@@ -431,7 +431,7 @@ export default function CustomerRequest({ floor, engines, onLaunchDesignFlow, on
   function exportColocationCsv() {
     if (isDedicated && activePlan) {
       const rows = [
-        'Rack ID,STDC Position,POD,Action,Allocated Power kW,Status',
+        'Rack ID,Data Center Position,POD,Action,Allocated Power kW,Status',
         ...activePlan.placements.map(p => [
           p.rack_id, p.position_id, p.pod_code, p.action, p.power_kw,
           confirmed[p.rack_id] ? 'Confirmed' : 'Suggested',
@@ -440,7 +440,7 @@ export default function CustomerRequest({ floor, engines, onLaunchDesignFlow, on
       downloadFile('rackcraft-colocation-reservation.csv', 'text/csv;charset=utf-8', rows.join('\r\n'));
     } else if (isRu && confirmedRu) {
       const rows = [
-        'STDC Position,POD,Rack Type,Allocated U Range,Requested U,Allocated Power kW,Remaining U,Remaining kW,Status',
+        'Data Center Position,POD,Rack Type,Allocated U Range,Requested U,Allocated Power kW,Remaining U,Remaining kW,Status',
         [
           confirmedRu.position_id, confirmedRu.pod_code, confirmedRu.rack_type,
           `U${confirmedRu.allocated_start_u}-U${confirmedRu.allocated_end_u}`,
@@ -476,7 +476,7 @@ export default function CustomerRequest({ floor, engines, onLaunchDesignFlow, on
       <div className="intake-split">
         <div className="panel intake-rail">
           <div className="intake-rail-head">
-            <span className="eyebrow">STDC Main POD Hall</span>
+            <span className="eyebrow">Data Center Main POD Hall</span>
             <h1>Colocation &amp; Power</h1>
             <p>Size power splits, full cabinets, or partial rack units and lock exact floor positions.</p>
           </div>
@@ -529,7 +529,7 @@ export default function CustomerRequest({ floor, engines, onLaunchDesignFlow, on
             <label className="field">
               <span>Preferred POD</span>
               <select value={preferredPod} onChange={e => setPreferredPod(e.target.value)}>
-                <option value="all">All STDC PODs</option>
+                <option value="all">All Data Center PODs</option>
                 <option value="POD-01">POD-01</option>
                 <option value="POD-02">POD-02</option>
                 <option value="POD-03">POD-03</option>
@@ -826,7 +826,7 @@ export default function CustomerRequest({ floor, engines, onLaunchDesignFlow, on
               <div className="ru-layout">
                 <aside className="panel ru-list-panel">
                   <div className="inspector-head">
-                    <h3>Recommended STDC racks</h3>
+                    <h3>Recommended data center racks</h3>
                     <span className="pill mint">{result.ru_recommendations.length} fits</span>
                   </div>
                   <p className="section-sub">Best-fit shared racks appear first to preserve full cabinets.</p>

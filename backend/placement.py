@@ -1,4 +1,4 @@
-"""Rank linked cabinet positions on the STDC floor without altering inventory."""
+"""Rank linked cabinet positions on the data center floor without altering inventory."""
 
 import json
 import os
@@ -89,7 +89,7 @@ def confirm_position(request: ConfirmationRequest, floor: dict,
 
 
 def read_floor() -> dict:
-    path = Path(__file__).resolve().parents[1] / "data" / "stdc-floor.json"
+    path = Path(__file__).resolve().parents[1] / "data" / "datacenter-floor.json"
     return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -137,14 +137,14 @@ def read_site_evidence(floor: dict) -> SiteEvidence | None:
     if configured:
         evidence = SiteEvidence.model_validate_json(Path(configured).read_text(encoding="utf-8-sig"))
         if not evidence.positions.keys() <= known:
-            raise ValueError("The site evidence file references positions outside the STDC layout.")
+            raise ValueError("The site evidence file references positions outside the data center layout.")
         merged.update(evidence.positions)
         if evidence.source not in sources:
             sources.insert(0, evidence.source)
 
     if not merged:
         return None
-    return SiteEvidence(source=", ".join(sources) if sources else "STDC Site Survey", positions=merged)
+    return SiteEvidence(source=", ".join(sources) if sources else "Data Center Site Survey", positions=merged)
 
 
 def eligible_positions(objects: list[dict], demand: RackDemand,
@@ -300,7 +300,7 @@ def rank_placements(
             (
                 "Every selected position passes footprint checks and verified facility utility limits."
                 if not missing_count
-                else "Every selected position passes physical footprint checks — utility headroom (power/cooling/ports) needs STDC facilities sign-off."
+                else "Every selected position passes physical footprint checks — utility headroom (power/cooling/ports) needs data center facilities sign-off."
             ),
         ]
         if len(placements) == 1:

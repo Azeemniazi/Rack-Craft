@@ -14,7 +14,7 @@ export function supportsHotAisleContainment(twin: RoomDigitalTwin) {
   const centerCode = twin.center.code.trim().toUpperCase()
   const floorCode = twin.floor.code.trim().toUpperCase().replace(/\s+/g, '')
   const floorName = twin.floor.name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '')
-  return centerCode === 'STDC' && (floorCode === 'F-1' || floorCode === 'F1' || floorName === 'firstfloor')
+  return (centerCode === 'DC-01' || centerCode === 'MAIN') && (floorCode === 'F-1' || floorCode === 'F1' || floorName === 'firstfloor')
 }
 
 export function resolveOverviewSceneProfile(requestedQuality: SceneQuality, capabilities: GraphicsCapabilities): OverviewSceneProfile {

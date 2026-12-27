@@ -1,6 +1,6 @@
 # RackCraft
 
-RackCraft sizes and assembles infrastructure designs, then recommends locations in the STDC Main POD Hall. Select the number of racks on the Requirements screen. Enter VM profiles or aggregate values, compare designs, and assemble each rack in Rack Studio. Review a ranked set of floor locations and confirm each rack individually. The Bill of Materials reflects the installed equipment.
+RackCraft sizes and assembles infrastructure designs, then recommends locations in the Data Center Main POD Hall. Select the number of racks on the Requirements screen. Enter VM profiles or aggregate values, compare designs, and assemble each rack in Rack Studio. Review a ranked set of floor locations and confirm each rack individually. The Bill of Materials reflects the installed equipment.
 
 ## Run locally on Windows
 
@@ -15,15 +15,15 @@ python -m uvicorn backend.main:app --host 127.0.0.1 --port 8768
 
 Open [RackCraft](http://127.0.0.1:8768/). The built frontend and API use the same local server. For development, run Uvicorn on port 8000 and run `npm.cmd --prefix frontend run dev` in another terminal.
 
-## STDC integration
+## Data center integration
 
-The imported snapshot uses the workbook-derived STDC first-floor layout. To refresh it from a layout export, run `python scripts/import_stdc.py --source <path-to-stdc-layout.json>`. The import keeps facility geometry and position status. It does not include customer fields.
+The imported snapshot uses the workbook-derived data center first-floor layout. To refresh it from a layout export, run `python scripts/import_datacenter.py --source <path-to-datacenter-layout.json>`. The import keeps facility geometry and position status. It does not include customer fields.
 
-The default floor view uses the 3D hall renderer and containment components under `frontend/src/stdc`. RackCraft supplies its own search, placement controls, draft overlays and project workspace.
+The default floor view uses the 3D hall renderer and containment components under `frontend/src/datacenter`. RackCraft supplies its own search, placement controls, draft overlays and project workspace.
 
 An available installed cabinet can host a proposed rack design. An empty position can host a new cabinet. Select the cabinet policy in the floor planner. Confirmations apply to the RackCraft draft. Position-level power, cooling and network headroom are flagged when evidence is unavailable. The 3D rack model's attribution is under [asset notices](frontend/public/models/ASSET-LICENSES.md).
 
-To add facility-approved capacity records, set `RACKCRAFT_SITE_EVIDENCE` to the local path of a JSON file with `source` (an approval or survey reference) and `positions` (a map keyed by STDC position ID). Each record may include `power_kw`, `cooling_kw`, `network_ports`, `mounting_depth_m`, and `available_ru`. Unknown fields should be omitted. These are available limits for the position, so missing or insufficient values stay visible in the planner. For installed cabinets, confirm the usable rack-unit range and mounting depth as part of the site check.
+To add facility-approved capacity records, set `RACKCRAFT_SITE_EVIDENCE` to the local path of a JSON file with `source` (an approval or survey reference) and `positions` (a map keyed by data center position ID). Each record may include `power_kw`, `cooling_kw`, `network_ports`, `mounting_depth_m`, and `available_ru`. Unknown fields should be omitted. These are available limits for the position, so missing or insufficient values stay visible in the planner. For installed cabinets, confirm the usable rack-unit range and mounting depth as part of the site check.
 
 Use **Save project** to save requirements, rack contents, build progress and floor confirmations. Reopen a saved design from **Projects**. By default, project data is stored in `data/rackcraft.sqlite3`. Set `RACKCRAFT_PROJECT_DB` to relocate it.
 

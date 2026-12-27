@@ -15,7 +15,7 @@ from dotenv import dotenv_values
 from pydantic import BaseModel, Field, ValidationError
 
 from .design import (
-    Design, Report, Requirements, auto_estimate_budget, budget_guidance,
+    Design, Report, Requirements, analyze_advisories, auto_estimate_budget, budget_guidance,
     catalogue, estimate_infra_envelope, pack_devices, size, validate,
 )
 
@@ -352,6 +352,7 @@ def _design_cache_key(requirements: Requirements, provider: Provider) -> str:
     import hashlib
     raw = json.dumps(
         {
+            "v": 3,
             "requirements": requirements.model_dump(exclude={"project"}),
             "provider": provider.name,
             "model": provider.model,
@@ -370,6 +371,7 @@ def _serialize_generate_result(
     baseline_opt,
     cached: bool = False,
     guidance: dict | None = None,
+    advisories: list[dict] | None = None,
 ) -> dict:
     return {
         "demand": demand,
@@ -380,6 +382,7 @@ def _serialize_generate_result(
         "cached": cached,
         "baseline": baseline_opt,
         "budget_guidance": guidance,
+        "advisories": advisories if advisories is not None else [],
     }
 
 
@@ -417,6 +420,154 @@ async def _run_options(provider: Provider, requirements: Requirements, baseline:
     return options, fallback_count
 
 
+def _design_signature(opt: dict) -> str:
+    return opt["design"].model_dump_json()
+
+
+def _strictly_dominated(cand: dict, others: list[dict]) -> bool:
+    """Return True if another valid option is >= on capacity and <= on cost & watts, strictly better on >=1."""
+    cr = cand["report"]
+    if not cr.valid:
+        return False
+    for o in others:
+        if o is cand:
+            continue
+        or_ = o["report"]
+        if not or_.valid:
+            continue
+        if (
+            or_.totals.cost <= cr.totals.cost
+            and or_.totals.watts <= cr.totals.watts
+            and or_.surviving.cpu >= cr.surviving.cpu
+            and or_.surviving.ram_gb >= cr.surviving.ram_gb
+            and or_.surviving.storage_tb + 1e-8 >= cr.surviving.storage_tb
+        ):
+            strictly_better = (
+                or_.totals.cost < cr.totals.cost
+                or or_.totals.watts < cr.totals.watts
+                or or_.surviving.cpu > cr.surviving.cpu
+                or or_.surviving.ram_gb > cr.surviving.ram_gb
+                or or_.surviving.storage_tb > cr.surviving.storage_tb + 1e-8
+            )
+            if strictly_better:
+                return True
+    return False
+
+
+def _reconcile_strategy_options(
+    options: list[dict],
+    baseline: list[tuple[str, Design, Report]],
+    requirements: Requirements,
+) -> list[dict]:
+    """Prune dominated AI proposals and assign labels strictly by verified Python metrics."""
+    deduped: list[dict] = []
+    seen: set[str] = set()
+    for opt in options:
+        sig = _design_signature(opt)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        deduped.append(opt)
+
+    valid_ai = [o for o in deduped if o["valid"]]
+    pool = [o for o in deduped if not _strictly_dominated(o, valid_ai)] if valid_ai else list(deduped)
+    pool_sigs = {_design_signature(o) for o in pool}
+
+    cheapest_valid_ai = min((o["report"].totals.cost for o in pool if o["valid"]), default=None)
+    valid_base = [entry for entry in baseline if entry[2].valid]
+    base_cheapest = min((e[2].totals.cost for e in valid_base), default=None)
+    need_baseline = (
+        len([o for o in pool if o["valid"]]) < 3
+        or (cheapest_valid_ai is not None and base_cheapest is not None and cheapest_valid_ai > base_cheapest * 1.25)
+    )
+    if need_baseline:
+        for b_name, b_design, b_report in baseline:
+            sig = b_design.model_dump_json()
+            if sig in pool_sigs:
+                continue
+            cand = serialize_option(b_name, b_design, b_report, []) | {
+                "source": "rule-based",
+                "initial_attempt": {"valid": b_report.valid, "metrics": b_report.totals.model_dump()},
+                "provider_error": None,
+            }
+            pool.append(cand)
+            pool_sigs.add(sig)
+        valid_all = [o for o in pool if o["valid"]]
+        if valid_all:
+            pool = [o for o in pool if not _strictly_dominated(o, valid_all)]
+
+    if not pool:
+        return options
+
+    def invalid_penalty(o):
+        r = o["report"]
+        if o["valid"]:
+            return (0, 0, 0, 0.0)
+        phys = sum(1 for i in r.issues if i.physical)
+        non_budget = sum(1 for i in r.issues if i.code != "budget")
+        budget_over = max(0.0, r.totals.cost - float(requirements.budget_usd))
+        return (1, phys, non_budget, budget_over)
+
+    def cost_key(o):
+        r = o["report"]
+        return (*invalid_penalty(o), r.totals.cost, r.totals.watts)
+
+    def headroom_key(o):
+        r = o["report"]
+        if o["valid"]:
+            return (0, 0, 0, 0.0, -r.surviving.cpu, -r.surviving.ram_gb, -r.surviving.storage_tb, r.totals.cost, r.totals.watts)
+        return (*invalid_penalty(o), -r.surviving.cpu, -r.surviving.ram_gb, r.totals.cost)
+
+    lowest = min(pool, key=cost_key)
+    rem_after_low = [o for o in pool if o is not lowest]
+    headroom = min(rem_after_low, key=headroom_key) if rem_after_low else lowest
+    rem_for_bal = [o for o in rem_after_low if o is not headroom]
+
+    power_cap = max(1.0, requirements.rack_power_kw * 1000 * requirements.rack_count)
+    budget_cap = max(1.0, float(requirements.budget_usd))
+    demand = requirements.demand()
+
+    def avg_surv_ratio(o):
+        r = o["report"]
+        ratios = []
+        for f in ("cpu", "ram_gb", "storage_tb"):
+            rv = getattr(demand, f)
+            if rv > 0:
+                surv = getattr(r.surviving, f) if requirements.n_plus_one else getattr(r.totals, f)
+                ratios.append(surv / rv)
+        return sum(ratios) / len(ratios) if ratios else 1.0
+
+    def balanced_key(o):
+        r = o["report"]
+        in_between = lowest["report"].totals.cost <= r.totals.cost <= headroom["report"].totals.cost
+        ratio = avg_surv_ratio(o)
+        bloat = max(0.0, ratio - 1.6)
+        dist = abs(ratio - 1.30)
+        norm = r.totals.watts / power_cap + r.totals.cost / budget_cap
+        return (*invalid_penalty(o), not in_between, round(bloat * 3.0 + dist * 1.4 + norm * 0.65, 4), r.totals.cost)
+
+    if rem_for_bal:
+        balanced = min(rem_for_bal, key=balanced_key)
+    elif rem_after_low:
+        balanced = headroom
+    else:
+        balanced = lowest
+
+    # Ensure strictly monotonic labeling: lowest <= balanced <= headroom when all valid
+    if (
+        balanced is not headroom
+        and lowest["valid"] and balanced["valid"] and headroom["valid"]
+        and balanced["report"].totals.cost > headroom["report"].totals.cost
+    ):
+        balanced, headroom = headroom, balanced
+
+    return [
+        {**lowest, "name": "Lowest cost"},
+        {**balanced, "name": "Balanced"},
+        {**headroom, "name": "Most headroom"},
+    ]
+
+
 async def generate_designs(requirements: Requirements, retries: int = 2,
                            provider: Provider | None = None,
                            deadline_s: float = 28.0) -> dict:
@@ -432,8 +583,10 @@ async def generate_designs(requirements: Requirements, retries: int = 2,
     warning: str | None = None
     if provider.name == "rule-based":
         options = [serialize_option(*entry, []) for entry in baseline]
+        advisories = analyze_advisories(requirements, baseline)
         return _serialize_generate_result(
-            requirements.demand(), provider, options, None, None, cached=False, guidance=guidance
+            requirements.demand(), provider, options, None, None,
+            cached=False, guidance=guidance, advisories=advisories,
         )
 
     cacheable = provider.name not in {"rule-based", "mock"} and provider.key != "test-key"
@@ -444,6 +597,8 @@ async def generate_designs(requirements: Requirements, retries: int = 2,
             if cached and cached.get("options"):
                 cached["cached"] = True
                 cached["budget_guidance"] = cached.get("budget_guidance") or guidance
+                if "advisories" not in cached:
+                    cached["advisories"] = guidance.get("advisories", [])
                 return cached
         except Exception:
             pass
@@ -478,8 +633,16 @@ async def generate_designs(requirements: Requirements, retries: int = 2,
                 "for affected options. Retry AI in ~30s or continue with these verified plans."
             )
 
+    if active_provider.name not in {"rule-based", "mock"}:
+        options = _reconcile_strategy_options(options, baseline, requirements)
+
+    advisories = analyze_advisories(
+        requirements,
+        [(o["name"], o["design"], o["report"]) for o in options],
+    )
     result = _serialize_generate_result(
-        requirements.demand(), active_provider, options, warning, baseline_opt, cached=False, guidance=guidance
+        requirements.demand(), active_provider, options, warning, baseline_opt,
+        cached=False, guidance=guidance, advisories=advisories,
     )
 
     if cacheable and fallback_count == 0 and all(opt.get("valid") for opt in options):
@@ -499,6 +662,7 @@ async def generate_designs(requirements: Requirements, retries: int = 2,
                 "warning": None,
                 "cached": False,
                 "budget_guidance": guidance,
+                "advisories": advisories,
                 "baseline": {
                     **baseline_opt,
                     "design": baseline_opt["design"].model_dump(),
@@ -525,8 +689,22 @@ def _describe_http_error(exc: httpx.HTTPError) -> str:
 async def _generate_option(client, provider, requirements, baseline, retries, deadline: float | None = None):
     name, baseline_design, baseline_report = baseline
     effective_retries = min(retries, 1) if not baseline_report.valid else retries
+    strategy_guidance = {
+        "Lowest cost": (
+            "Minimize total USD cost: choose the fewest/cheapest servers that barely clear demand "
+            "and N+1 without over-provisioning."
+        ),
+        "Balanced": (
+            "Balance cost, power, and ~20-40% growth headroom above demand and N+1."
+        ),
+        "Most headroom": (
+            "Maximize surviving N+1 CPU, RAM, and storage while staying within "
+            "budget_envelope.remaining_server_budget_usd and max_server_watts_per_rack."
+        ),
+    }.get(name, "")
     payload = {
         "strategy": name,
+        "strategy_guidance": strategy_guidance,
         "requirements": requirements.model_dump(exclude={"project", "profiles", "totals"}),
         "demand": requirements.demand().model_dump(),
         "budget_envelope": estimate_infra_envelope(requirements),
@@ -740,7 +918,7 @@ async def parse_requirements_prompt(prompt: str, provider: Provider | None = Non
         "profiles (list of {name: str, count: int, cpu: int, ram_gb: int, storage_tb: float}; "
         "use sensible VM sizes like app=4vCPU/16GB/0.5TB, db=8vCPU/32GB/1TB, web=2vCPU/8GB/0.2TB when unspecified), "
         "rack_count (int >= 1, default 2), rack_units (int 6..42, default 42), "
-        "cabinet_sku ('apc-er6202' for 1000mm STDC-compatible default or 'rc-cab' if 1070mm requested), "
+        "cabinet_sku ('apc-er6202' for 1000mm data-center-compatible default or 'rc-cab' if 1070mm requested), "
         "budget_usd (number > 0, or null if the user did not mention a budget), rack_power_kw (number > 0, default 9), "
         "n_plus_one (bool, default true), dual_network (bool), ups (bool), "
         "summary (1 crisp sentence explaining what you extracted)."

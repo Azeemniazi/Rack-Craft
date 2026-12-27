@@ -51,7 +51,7 @@ export const ROLE_INFO = {
     short: 'Cabinet',
     colorClass: 'role-enclosure',
     purpose: 'The steel 42U frame enclosure that physically houses and cools all mounted hardware.',
-    placementRule: '0U enclosure shell; depth must fit the surveyed STDC floor position.',
+    placementRule: '0U enclosure shell; depth must fit the surveyed data center floor position.',
   },
 };
 

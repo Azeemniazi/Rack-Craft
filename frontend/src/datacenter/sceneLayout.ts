@@ -33,7 +33,7 @@ function positionLane(items: DigitalTwinObject[], centerZ: number, rowCode: 'UPP
 }
 
 /**
- * Imported schematic rows can contain far more positions than a surveyed STDC
+ * Imported schematic rows can contain far more positions than a surveyed data center
  * pod. Split those long lanes into deterministic paired banks for rendering.
  * The source podCode, sequence, identity, status and metadata remain unchanged.
  */

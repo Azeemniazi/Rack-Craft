@@ -55,7 +55,7 @@ def floor_allocations() -> dict:
 
 
 class EvidenceUpsertRequest(UtilityEvidence):
-    source: str = Field(default="STDC Site Survey", min_length=1, max_length=160)
+    source: str = Field(default="Data Center Site Survey", min_length=1, max_length=160)
 
 
 @app.get("/api/floor/evidence")
@@ -74,7 +74,7 @@ def list_floor_evidence() -> dict:
 def save_floor_evidence(position_id: str, payload: EvidenceUpsertRequest) -> dict:
     known = {item["externalCode"] for item in read_floor()["objects"] if item["kind"] in {"rack", "rack_space"}}
     if position_id not in known:
-        raise HTTPException(404, f"Unknown STDC position: {position_id}.")
+        raise HTTPException(404, f"Unknown data center position: {position_id}.")
     record = projects.upsert_site_evidence(position_id, payload.model_dump())
     return {"position_id": position_id, "evidence": record}
 
@@ -83,7 +83,7 @@ def save_floor_evidence(position_id: str, payload: EvidenceUpsertRequest) -> dic
 def bulk_save_floor_evidence(payload: SiteEvidence) -> dict:
     known = {item["externalCode"] for item in read_floor()["objects"] if item["kind"] in {"rack", "rack_space"}}
     if not payload.positions.keys() <= known:
-        raise HTTPException(422, "Site evidence references positions outside the STDC layout.")
+        raise HTTPException(422, "Site evidence references positions outside the data center layout.")
     count = projects.bulk_upsert_site_evidence(
         {pos: ev.model_dump() for pos, ev in payload.positions.items()},
         payload.source,

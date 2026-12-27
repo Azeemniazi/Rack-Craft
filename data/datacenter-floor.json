@@ -1,8 +1,8 @@
 {
-  "source": "STDC workbook-derived layout",
+  "source": "Data center workbook-derived layout",
   "snapshot": true,
   "center": {
-    "code": "STDC",
+    "code": "DC-01",
     "name": "Satellite Town Data Center",
     "city": "Rawalpindi"
   },

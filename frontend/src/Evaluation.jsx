@@ -137,11 +137,23 @@ function CrossModelMatrix({ runs, selectedRun, onSelect }) {
     const single = run.summary?.find(s => s.method === 'Single model attempt');
     const repaired = run.summary?.find(s => s.method === 'Validated model + repair');
     if (!single || !repaired) continue;
+    const modelLow = String(run.model || '').toLowerCase();
+    const badge = run.mock
+      ? 'Synthetic mock'
+      : run.provider === 'groq'
+        ? (modelLow.includes('120b') ? 'Cloud 120B' : 'Cloud AI')
+        : modelLow.includes('7b')
+          ? 'Local 7B'
+          : modelLow.includes('3b')
+            ? 'Local 3B'
+            : modelLow.includes('14b')
+              ? 'Local 14B'
+              : `Local ${run.provider}`;
     rows.push({
       key: run.slug,
       slug: run.slug,
       label: `${run.provider} · ${run.model}`,
-      badge: run.mock ? 'Synthetic mock' : run.provider === 'groq' ? 'Cloud 120B' : 'Local 3B',
+      badge,
       singlePct: single.validity_pct,
       repairedPct: repaired.validity_pct,
       lift: Number((repaired.validity_pct - single.validity_pct).toFixed(1)),

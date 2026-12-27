@@ -96,6 +96,7 @@ export default function Requirements({
   const [estimating, setEstimating] = useState(false);
   const [estimateMsg, setEstimateMsg] = useState('');
   const [estimateErr, setEstimateErr] = useState('');
+  const [serverAdvisories, setServerAdvisories] = useState([]);
 
   async function autoFitBudget() {
     setEstimating(true);
@@ -103,6 +104,7 @@ export default function Requirements({
     setEstimateMsg('');
     try {
       const est = await read('/requirements/estimate', value);
+      if (Array.isArray(est.advisories)) setServerAdvisories(est.advisories);
       if (est.recommended_budget_usd) {
         onChange({ ...value, budget_usd: est.recommended_budget_usd });
         setEstimateMsg(`Set budget to $${Number(est.recommended_budget_usd).toLocaleString()} (min feasible $${Number(est.min_feasible_cost).toLocaleString()}).`);
@@ -114,6 +116,14 @@ export default function Requirements({
     } finally {
       setEstimating(false);
     }
+  }
+
+  function applyAdvisory(patch) {
+    if (!patch) return;
+    const next = { ...value, ...patch };
+    if (patch.totals) next.totals = { ...value.totals, ...patch.totals };
+    onChange(next);
+    setServerAdvisories([]);
   }
 
   async function parseBriefPrompt(textOverride) {
@@ -165,6 +175,91 @@ export default function Requirements({
     const perRack = (enc?.price || 0) + (pdu?.price || 0) * mult + (minSwitch?.price || 0) * mult + (ups?.price || 0);
     return perRack * Math.max(1, Number(value.rack_count) || 1);
   }, [catalog, value.cabinet_sku, value.dual_network, value.ups, value.rack_count]);
+
+  const advisories = useMemo(() => {
+    const cpu = Number(totals.cpu || 0);
+    const ram = Number(totals.ram_gb || 0);
+    const storage = Number(totals.storage_tb || 0);
+    const racks = Number(value.rack_count || 1);
+    const rackUnits = Number(value.rack_units || 42);
+    const allowTotalsPatch = value.mode === 'totals';
+    const list = [];
+    const seen = new Set();
+    const push = item => {
+      if (seen.has(item.id)) return;
+      seen.add(item.id);
+      list.push(item);
+    };
+
+    if (cpu >= 32 && ram / cpu < 4.0) {
+      const suggestedRam = Math.ceil((cpu * 8) / 64) * 64;
+      push({
+        id: 'low_ram_ratio',
+        severity: 'warning',
+        title: 'Low RAM-to-vCPU ratio',
+        message: `${ram.toLocaleString()} GB for ${cpu.toLocaleString()} vCPU (${(ram / cpu).toFixed(1)} GB/vCPU) is unusually low — enterprise servers ship with ≥8 GB/core.`,
+        action_label: allowTotalsPatch ? `Raise RAM to ${suggestedRam.toLocaleString()} GB` : null,
+        patch: allowTotalsPatch ? { totals: { cpu, ram_gb: suggestedRam, storage_tb: storage } } : null,
+      });
+    }
+    if (cpu > 0 && ram / cpu > 24.0) {
+      const suggestedCpu = Math.ceil((ram / 16) / 16) * 16;
+      push({
+        id: 'high_ram_ratio',
+        severity: 'warning',
+        title: 'Very high RAM-to-vCPU ratio',
+        message: `${ram.toLocaleString()} GB for ${cpu.toLocaleString()} vCPU (${(ram / cpu).toFixed(1)} GB/vCPU) exceeds memory-optimized nodes (24 GB/core).`,
+        action_label: allowTotalsPatch ? `Raise compute to ${suggestedCpu.toLocaleString()} vCPU` : null,
+        patch: allowTotalsPatch ? { totals: { cpu: suggestedCpu, ram_gb: ram, storage_tb: storage } } : null,
+      });
+    }
+    if (cpu >= 48 && storage < Math.max(4, cpu * 0.05)) {
+      const suggestedStorage = Math.max(12, Math.ceil(cpu * 0.125));
+      push({
+        id: 'low_storage',
+        severity: 'warning',
+        title: 'Tight raw storage target',
+        message: `${storage} TB raw for ${cpu.toLocaleString()} vCPU leaves minimal space for OS, VM disks, and RAID overhead.`,
+        action_label: allowTotalsPatch ? `Raise storage to ${suggestedStorage} TB` : null,
+        patch: allowTotalsPatch ? { totals: { cpu, ram_gb: ram, storage_tb: suggestedStorage } } : null,
+      });
+    }
+    if (racks >= 3 && cpu <= 96 && ram <= 768 && storage <= 40) {
+      const nextRacks = Math.max(1, racks - 1);
+      push({
+        id: 'over_allocated_racks',
+        severity: 'info',
+        title: 'Fewer racks may fit this load',
+        message: `${racks} racks is lightly loaded for this workload. Consolidating to ${nextRacks} rack${nextRacks !== 1 ? 's' : ''} reduces cabinet, switch, and PDU costs.`,
+        action_label: `Use ${nextRacks} rack${nextRacks !== 1 ? 's' : ''}`,
+        patch: { rack_count: nextRacks },
+      });
+    }
+    if (rackUnits < 18 && value.ups) {
+      push({
+        id: 'tight_u_with_ups',
+        severity: 'warning',
+        title: 'Limited U-space with UPS',
+        message: `In a ${rackUnits}U rack, UPS + ToR switch(es) take 4–8U, leaving tight room for servers.`,
+        action_label: 'Use 24U rack height',
+        patch: { rack_units: 24 },
+      });
+    }
+    if (!value.n_plus_one && (cpu >= 128 || racks >= 2)) {
+      push({
+        id: 'no_n_plus_one',
+        severity: 'info',
+        title: 'Single-host failure not covered',
+        message: 'N+1 host resilience is off for a multi-rack or 128+ vCPU build.',
+        action_label: 'Enable N+1 resilience',
+        patch: { n_plus_one: true },
+      });
+    }
+    for (const s of serverAdvisories) {
+      push(s);
+    }
+    return list;
+  }, [totals.cpu, totals.ram_gb, totals.storage_tb, value.mode, value.rack_count, value.rack_units, value.ups, value.n_plus_one, serverAdvisories]);
 
   return (
     <section className="requirements fade-in">
@@ -381,7 +476,7 @@ export default function Requirements({
                   ))}
                 </select>
                 <span className={`pill ${fitsEmptyFloor ? 'mint' : 'amber'}`}>
-                  {fitsEmptyFloor ? 'Fits STDC new & installed' : 'Installed cabinets only'}
+                  {fitsEmptyFloor ? 'Fits new & installed spaces' : 'Installed cabinets only'}
                 </span>
               </div>
             </label>
@@ -479,7 +574,7 @@ export default function Requirements({
             {infraFloor > 0 && (
               <div><span><ShieldIcon size={14} /> Infra floor</span><strong>${infraFloor.toLocaleString()}</strong></div>
             )}
-            <div><span><ServerIcon size={14} /> Target floor</span><strong>STDC First Floor</strong></div>
+            <div><span><ServerIcon size={14} /> Target floor</span><strong>Data Center First Floor</strong></div>
           </div>
           <div className="budget-autofit-row">
             <button
@@ -496,6 +591,30 @@ export default function Requirements({
             {estimateMsg && <small className="budget-delta-ok" role="status">{estimateMsg}</small>}
             {estimateErr && <small className="budget-delta-over" role="alert">{estimateErr}</small>}
           </div>
+          {advisories.length > 0 && (
+            <div className="advisory-list" aria-label="Sizing suggestions">
+              <div className="advisory-head">Sizing suggestions</div>
+              {advisories.map(item => (
+                <div key={item.id} className={`advisory-card ${item.severity === 'warning' ? 'warn' : 'info'}`}>
+                  <div className="advisory-title">
+                    <span className="advisory-badge">{item.severity === 'warning' ? 'Check' : 'Tip'}</span>
+                    <strong>{item.title}</strong>
+                  </div>
+                  <p>{item.message}</p>
+                  {item.patch && item.action_label && (
+                    <button
+                      type="button"
+                      className="ghost-btn advisory-apply-btn"
+                      disabled={busy}
+                      onClick={() => applyAdvisory(item.patch)}
+                    >
+                      {item.action_label}
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
 
         </aside>
       </form>

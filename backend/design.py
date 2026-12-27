@@ -518,19 +518,45 @@ def size(requirements: Requirements) -> list[tuple[str, Design, Report]]:
         fallback = compute_skus[0] if compute_skus else next(iter(catalog.values()))
         consider({fallback["id"]: requirements.rack_count})
 
+    def _surviving_ratio(report: Report) -> float:
+        ratios = []
+        for field in ("cpu", "ram_gb", "storage_tb"):
+            req_val = getattr(demand, field)
+            if req_val > 0:
+                surv = getattr(report.surviving, field) if requirements.n_plus_one else getattr(report.totals, field)
+                ratios.append(surv / req_val)
+        return sum(ratios) / len(ratios) if ratios else 1.0
+
     def score(pair, strategy):
         _, report = pair
         totals = report.totals
         if report.valid:
+            avg_ratio = _surviving_ratio(report)
             if strategy == "Lowest cost":
                 return (0, 0, 0, 0.0, 0.0, totals.cost, totals.watts)
             if strategy == "Most headroom":
-                return (0, 0, 0, 0.0, 0.0, -report.surviving.cpu, -report.surviving.ram_gb, -report.surviving.storage_tb, totals.cost)
+                # Prefer strong growth headroom (+40% to +120% above demand) while penalizing runaway bloat (>2.5x).
+                bloat = max(0.0, avg_ratio - 2.5)
+                under_sweet = max(0.0, 1.4 - avg_ratio)
+                return (
+                    0, 0, 0, 0.0, 0.0,
+                    round(bloat * 4.0 + under_sweet * 0.5, 4),
+                    -min(avg_ratio, 2.5),
+                    -report.surviving.cpu,
+                    totals.cost,
+                )
+            # Balanced: sweet-spot ~15%–45% surviving headroom above demand, penalizing bloat past +60%.
+            bloat = max(0.0, avg_ratio - 1.6)
+            distance_from_sweet = abs(avg_ratio - 1.30)
+            norm = (
+                totals.watts / (requirements.rack_power_kw * 1000 * requirements.rack_count)
+                + totals.cost / requirements.budget_usd
+            )
             return (
                 0, 0, 0, 0.0, 0.0,
-                totals.watts / (requirements.rack_power_kw * 1000 * requirements.rack_count)
-                + totals.cost / requirements.budget_usd,
-                -report.surviving.cpu,
+                round(bloat * 3.0 + distance_from_sweet * 1.4 + norm * 0.65, 4),
+                totals.cost,
+                totals.watts,
             )
         physical_issues = len([i for i in report.issues if i.physical])
         non_budget_issues = len([i for i in report.issues if i.code != "budget"])
@@ -560,6 +586,31 @@ def size(requirements: Requirements) -> list[tuple[str, Design, Report]]:
                      and pair[1].valid == ranked[0][1].valid), ranked[0])
         chosen.add(best[0].model_dump_json())
         options.append((strategy, *best))
+
+    # Enforce monotonic cost ordering across all 3 valid options: Lowest cost <= Balanced <= Most headroom.
+    if (
+        len(options) == 3
+        and all(opt[2].valid for opt in options)
+        and options[1][2].totals.cost > options[2][2].totals.cost
+    ):
+        low_opt, bal_opt, head_opt = options
+        low_cost = low_opt[2].totals.cost
+        head_cost = head_opt[2].totals.cost
+        low_sig = low_opt[1].model_dump_json()
+        head_sig = head_opt[1].model_dump_json()
+        between = [
+            pair for pair in variants
+            if pair[1].valid
+            and pair[0].model_dump_json() not in {low_sig, head_sig}
+            and low_cost <= pair[1].totals.cost <= head_cost
+        ]
+        if between:
+            new_bal = min(between, key=lambda pair: score(pair, "Balanced"))
+            options[1] = ("Balanced", *new_bal)
+        else:
+            options[1] = ("Balanced", head_opt[1], head_opt[2])
+            options[2] = ("Most headroom", bal_opt[1], bal_opt[2])
+
     return options
 
 
@@ -598,6 +649,7 @@ def budget_guidance(
             "remaining_server_budget_usd": infra["remaining_server_budget_usd"],
             "max_server_watts_per_rack": infra["max_server_watts_per_rack"],
             "message": message,
+            "advisories": analyze_advisories(requirements, evaluated),
         }
 
     # No candidate satisfied non-budget constraints (physical, power, U-space, or capacity)
@@ -615,7 +667,203 @@ def budget_guidance(
         "remaining_server_budget_usd": infra["remaining_server_budget_usd"],
         "max_server_watts_per_rack": infra["max_server_watts_per_rack"],
         "message": f"Non-budget constraint blocks sizing: {detail}",
+        "advisories": analyze_advisories(requirements, evaluated),
     }
+
+
+def analyze_advisories(
+    requirements: Requirements,
+    options: list[tuple[str, Design, Report]] | None = None,
+) -> list[dict]:
+    """Generate non-blocking presales suggestions for lopsided or unrealistic requirements."""
+    demand = requirements.demand()
+    advisories: list[dict] = []
+    allow_totals_patch = requirements.mode == "totals"
+    totals_dict = demand.model_dump()
+
+    def make_totals_patch(**updates):
+        if not allow_totals_patch:
+            return None
+        return {"totals": {**totals_dict, **updates}}
+
+    # 1. Low RAM-to-vCPU ratio (< 4 GB/vCPU)
+    if demand.cpu >= 32 and demand.ram_gb / max(demand.cpu, 1) < 4.0:
+        suggested_ram = int(ceil(demand.cpu * 8 / 64) * 64)
+        ratio = demand.ram_gb / max(demand.cpu, 1)
+        advisories.append({
+            "id": "low_ram_ratio",
+            "severity": "warning",
+            "title": "Low RAM-to-vCPU ratio",
+            "message": (
+                f"{demand.ram_gb:,} GB for {demand.cpu:,} vCPU ({ratio:.1f} GB/vCPU) is unusually low "
+                f"for virtualization — standard servers ship with ≥8 GB/core. "
+                f"Consider raising RAM to {suggested_ram:,} GB (or lowering vCPU)."
+            ),
+            "action_label": f"Raise RAM to {suggested_ram:,} GB" if allow_totals_patch else None,
+            "patch": make_totals_patch(ram_gb=suggested_ram),
+        })
+
+    # 2. Extreme high RAM-to-vCPU ratio (> 24 GB/vCPU)
+    if demand.cpu > 0 and demand.ram_gb / demand.cpu > 24.0:
+        suggested_cpu = int(ceil(demand.ram_gb / 16 / 16) * 16)
+        ratio = demand.ram_gb / demand.cpu
+        advisories.append({
+            "id": "high_ram_ratio",
+            "severity": "warning",
+            "title": "Very high RAM-to-vCPU ratio",
+            "message": (
+                f"{demand.ram_gb:,} GB for {demand.cpu:,} vCPU ({ratio:.1f} GB/vCPU) exceeds even "
+                f"memory-optimized nodes (24 GB/core). Confirm in-memory DB sizing or raise compute "
+                f"to ~{suggested_cpu:,} vCPU."
+            ),
+            "action_label": f"Raise compute to {suggested_cpu:,} vCPU" if allow_totals_patch else None,
+            "patch": make_totals_patch(cpu=suggested_cpu),
+        })
+
+    # 3. Very low storage for compute
+    if demand.cpu >= 48 and demand.storage_tb < max(4.0, demand.cpu * 0.05):
+        suggested_storage = float(max(12, int(ceil(demand.cpu * 0.125))))
+        advisories.append({
+            "id": "low_storage",
+            "severity": "warning",
+            "title": "Tight raw storage target",
+            "message": (
+                f"{demand.storage_tb:g} TB raw for {demand.cpu:,} vCPU leaves minimal headroom for "
+                f"hypervisor OS, VM disks, and RAID/replication overhead. Consider ~{suggested_storage:g} TB raw."
+            ),
+            "action_label": f"Raise storage to {suggested_storage:g} TB" if allow_totals_patch else None,
+            "patch": make_totals_patch(storage_tb=suggested_storage),
+        })
+
+    # 4. Hardware-bundled RAM headroom note (explains why suggested RAM > requested RAM)
+    if options and demand.cpu > 0 and demand.ram_gb / demand.cpu < 8.0 and demand.ram_gb / demand.cpu >= 4.0:
+        valid_opts = [p for p in options if p[2].valid]
+        if valid_opts:
+            cheapest = min(valid_opts, key=lambda p: p[2].totals.cost)
+            surv_ram = cheapest[2].surviving.ram_gb if requirements.n_plus_one else cheapest[2].totals.ram_gb
+            if demand.ram_gb > 0 and surv_ram >= demand.ram_gb * 1.25:
+                pct = round((surv_ram / demand.ram_gb - 1.0) * 100)
+                advisories.append({
+                    "id": "bundled_ram_headroom",
+                    "severity": "info",
+                    "title": "Free bundled RAM headroom",
+                    "message": (
+                        f"Your cheapest valid build delivers {surv_ram:,} GB "
+                        f"{'N-1 surviving ' if requirements.n_plus_one else ''}RAM "
+                        f"(+{pct}% above your {demand.ram_gb:,} GB target) because catalogue servers ship "
+                        f"with ≥8 GB/core. You can raise your RAM target to {surv_ram:,} GB at $0 extra cost."
+                    ),
+                    "action_label": f"Set RAM target to {surv_ram:,} GB" if allow_totals_patch else None,
+                    "patch": make_totals_patch(ram_gb=int(surv_ram)),
+                })
+
+    # 5. Over-allocated rack count
+    infra = estimate_infra_envelope(requirements)
+    if requirements.rack_count > 1:
+        over_racks = False
+        if demand.cpu <= 96 and demand.ram_gb <= 768 and demand.storage_tb <= 40 and requirements.rack_count >= 3:
+            over_racks = True
+        elif options:
+            cheapest_opt = min(options, key=lambda p: (not p[2].valid, p[2].totals.cost))
+            rep = cheapest_opt[2]
+            total_w = rep.totals.watts
+            total_u = sum(m.occupied_u for m in rep.racks.values())
+            specs = catalogue()
+            server_count = sum(
+                item["quantity"] for item in rep.bom
+                if item["sku"] in specs and specs[item["sku"]]["category"] in {"compute", "storage", "accelerator"}
+            )
+            if (
+                (requirements.rack_count >= 3 and server_count <= requirements.rack_count)
+                or (
+                    requirements.rack_count >= 2
+                    and total_w < requirements.rack_power_kw * 1000 * 0.45
+                    and total_u < requirements.rack_units * 0.35
+                )
+            ):
+                over_racks = True
+        if over_racks:
+            target_racks = max(1, requirements.rack_count - 1)
+            est_save = infra["infra_cost_per_rack_usd"] * (requirements.rack_count - target_racks)
+            advisories.append({
+                "id": "over_allocated_racks",
+                "severity": "info",
+                "title": "Fewer racks may fit this load",
+                "message": (
+                    f"{requirements.rack_count} racks is lightly loaded for this workload — consolidating "
+                    f"to {target_racks} rack{'s' if target_racks != 1 else ''} could save ~${est_save:,.0f} "
+                    f"in cabinets, switches, and PDUs."
+                ),
+                "action_label": f"Use {target_racks} rack{'s' if target_racks != 1 else ''}",
+                "patch": {"rack_count": target_racks},
+            })
+
+    # 6. Under-allocated racks / power or rack-space overflow
+    if options:
+        best_opt = min(options, key=lambda p: (not p[2].valid, len(p[2].issues), p[2].totals.cost))
+        overflow_codes = {i.code for i in best_opt[2].issues}
+        if overflow_codes & {"rack_power", "feed_capacity", "rack_bounds", "slot_overlap", "capacity", "n_plus_one"}:
+            total_w = best_opt[2].totals.watts
+            space_limited = bool(overflow_codes & {"rack_bounds", "slot_overlap", "capacity", "n_plus_one"})
+            if space_limited and requirements.rack_units < 42:
+                advisories.append({
+                    "id": "power_or_space_overflow",
+                    "severity": "warning",
+                    "title": "Rack height too small for this load",
+                    "message": (
+                        f"A {requirements.rack_units}U rack cannot physically fit enough servers to satisfy "
+                        f"this workload's capacity and N+1 requirements. Increase rack height to 42U or add more racks."
+                    ),
+                    "action_label": "Use 42U rack height",
+                    "patch": {"rack_units": 42},
+                })
+            else:
+                needed = max(
+                    requirements.rack_count + 1,
+                    int(ceil(total_w / max(1.0, requirements.rack_power_kw * 1000 * 0.85))),
+                )
+                advisories.append({
+                    "id": "power_or_space_overflow",
+                    "severity": "warning",
+                    "title": "More racks or power/rack needed",
+                    "message": (
+                        f"Estimated load ({total_w / 1000:.2f} kW total) or rack space exceeds "
+                        f"{requirements.rack_count} × {requirements.rack_power_kw:g} kW / {requirements.rack_units}U. "
+                        f"Expand to {needed} racks or increase max power per rack."
+                    ),
+                    "action_label": f"Expand to {needed} racks",
+                    "patch": {"rack_count": needed},
+                })
+
+    # 7. Tight rack height with UPS
+    if requirements.rack_units < 18 and requirements.ups:
+        advisories.append({
+            "id": "tight_u_with_ups",
+            "severity": "warning",
+            "title": "Limited U-space with UPS",
+            "message": (
+                f"In a {requirements.rack_units}U rack, a rack-mount UPS and ToR switch(es) take 4–8U, "
+                f"leaving tight room for servers. Consider 24U or 42U."
+            ),
+            "action_label": "Use 24U rack height",
+            "patch": {"rack_units": 24},
+        })
+
+    # 8. No N+1 on production-scale cluster
+    if not requirements.n_plus_one and (demand.cpu >= 128 or requirements.rack_count >= 2):
+        advisories.append({
+            "id": "no_n_plus_one",
+            "severity": "info",
+            "title": "Single-host failure not covered",
+            "message": (
+                "N+1 host resilience is off for a multi-rack or 128+ vCPU design — one server failure "
+                "would drop below workload targets. Enable N+1 for production HA."
+            ),
+            "action_label": "Enable N+1 resilience",
+            "patch": {"n_plus_one": True},
+        })
+
+    return advisories
 
 
 def auto_estimate_budget(requirements: Requirements) -> tuple[int, int]:

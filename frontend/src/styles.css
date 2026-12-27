@@ -1477,7 +1477,7 @@ main {
 .inst-price { font-variant-numeric: tabular-nums; color: var(--muted); }
 
 /* ==========================================================================
-   Step 4: STDC Floor (Seamless Architectural 3D & 2D Blueprint)
+   Step 4: Data Center Floor (Seamless Architectural 3D & 2D Blueprint)
    ========================================================================== */
 .floor-grid { display: grid; grid-template-columns: minmax(0, 1fr) 350px; gap: 14px; align-items: start; }
 .floor-canvas { min-height: 430px; padding: 0; overflow: hidden; background: #e9eff1; color: var(--text); }

@@ -3,7 +3,7 @@ import { formatMoney } from './RackStudio';
 import { StudioElevation } from './StudioArtwork';
 import { ArrowRightIcon, CheckIcon } from './Icons';
 
-export default function Compare({ results, requirements, catalog, onSelect, onAdjustBudget }) {
+export default function Compare({ results, requirements, catalog, onSelect, onAdjustBudget, onApplyAdvisoryPatch }) {
   const [selected, setSelected] = useState('Balanced');
   const [showReference, setShowReference] = useState(false);
   const options = showReference && results.baseline
@@ -15,6 +15,21 @@ export default function Compare({ results, requirements, catalog, onSelect, onAd
 
   const budgetUsd = Number(requirements?.budget_usd || 0);
   const guidance = results.budget_guidance;
+  const advisories = Array.isArray(results.advisories) ? results.advisories : [];
+  const serverCats = new Set(['compute', 'storage', 'accelerator']);
+  const formatServers = option => {
+    const entries = (option.report.bom || []).filter(item => serverCats.has(catalog[item.sku]?.category));
+    if (!entries.length) return <span className="compare-sub-n1">No server chassis</span>;
+    return (
+      <div className="compare-servers-cell">
+        {entries.map(item => (
+          <span key={item.sku}>
+            <strong>{item.quantity}×</strong> {item.name}
+          </span>
+        ))}
+      </div>
+    );
+  };
   const formatBudgetDelta = cost => {
     if (!budgetUsd) return null;
     const delta = Math.round(cost - budgetUsd);
@@ -31,10 +46,32 @@ export default function Compare({ results, requirements, catalog, onSelect, onAd
         {formatBudgetDelta(option.report.totals.cost)}
       </span>
     )],
+    ['Servers', option => formatServers(option)],
     ['Equipment load', option => ((option.report.totals.watts || 0) / 1000).toFixed(2) + ' kW'],
-    ['Compute', option => option.report.totals.cpu.toLocaleString() + ' vCPU'],
-    ['Memory', option => option.report.totals.ram_gb.toLocaleString() + ' GB'],
-    ['Raw storage', option => Number(option.report.totals.storage_tb.toFixed(2)).toLocaleString() + ' TB'],
+    ['Compute', option => (
+      <span className="compare-cost-cell">
+        <span>{option.report.totals.cpu.toLocaleString()} vCPU</span>
+        {requirements?.n_plus_one && option.report.surviving && (
+          <small className="compare-sub-n1">{option.report.surviving.cpu.toLocaleString()} vCPU N-1</small>
+        )}
+      </span>
+    )],
+    ['Memory', option => (
+      <span className="compare-cost-cell">
+        <span>{option.report.totals.ram_gb.toLocaleString()} GB</span>
+        {requirements?.n_plus_one && option.report.surviving && (
+          <small className="compare-sub-n1">{option.report.surviving.ram_gb.toLocaleString()} GB N-1</small>
+        )}
+      </span>
+    )],
+    ['Raw storage', option => (
+      <span className="compare-cost-cell">
+        <span>{Number(option.report.totals.storage_tb.toFixed(2)).toLocaleString()} TB</span>
+        {requirements?.n_plus_one && option.report.surviving && (
+          <small className="compare-sub-n1">{Number(option.report.surviving.storage_tb.toFixed(2)).toLocaleString()} TB N-1</small>
+        )}
+      </span>
+    )],
     ['Host loss check', option => !requirements?.n_plus_one
       ? 'Not requested'
       : option.report.issues.some(issue => issue.code === 'n_plus_one')
@@ -93,6 +130,31 @@ export default function Compare({ results, requirements, catalog, onSelect, onAd
           ))}</tbody>
         </table>
       </div>
+      {advisories.length > 0 && (
+        <div className="compare-advisories" aria-label="Presales advisor notes">
+          <div className="advisory-head">Presales advisor notes</div>
+          <div className="advisory-grid">
+            {advisories.map(item => (
+              <div key={item.id} className={`advisory-card ${item.severity === 'warning' ? 'warn' : 'info'}`}>
+                <div className="advisory-title">
+                  <span className="advisory-badge">{item.severity === 'warning' ? 'Check' : 'Tip'}</span>
+                  <strong>{item.title}</strong>
+                </div>
+                <p>{item.message}</p>
+                {item.patch && item.action_label && onApplyAdvisoryPatch && (
+                  <button
+                    type="button"
+                    className="ghost-btn advisory-apply-btn"
+                    onClick={() => onApplyAdvisoryPatch(item.patch)}
+                  >
+                    {item.action_label} &amp; re-compare
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
       <div className="premium-comparison-footer">
         <div className="premium-compare-tools">
           {results.baseline && <button type="button" className="ghost-btn" aria-pressed={showReference}

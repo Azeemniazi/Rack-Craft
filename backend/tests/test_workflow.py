@@ -643,3 +643,150 @@ class RackCraftWorkflowTest(unittest.TestCase):
             self.assertEqual(opt["source"], "rule-based fallback")
             self.assertTrue(opt["valid"])
             self.assertTrue(opt["repair_trace"])
+
+    def test_ai_options_reconciled_so_lowest_cost_is_actually_cheapest(self):
+        # Reproduce the exact screenshot bug: LLM returns expensive strictly-dominated mix for "Lowest cost"
+        # (2x rc-c48 costs $1,000 & 140W more than 1x rc-c96 for identical vCPU/RAM/storage & same N+1 max host!).
+        async def fake_misordered(self_provider, client, payload):
+            strat = payload.get("strategy")
+            if strat == "Lowest cost":
+                return {"racks": [[{"sku": "rc-c48", "quantity": 2}, {"sku": "rc-c96", "quantity": 1}, {"sku": "rc-c32", "quantity": 1}],
+                                  [{"sku": "rc-c48", "quantity": 2}, {"sku": "rc-c96", "quantity": 1}, {"sku": "rc-c32", "quantity": 1}]]}, 180
+            if strat == "Balanced":
+                return {"racks": [[{"sku": "rc-c64", "quantity": 2}],
+                                  [{"sku": "rc-c64", "quantity": 2}]]}, 180
+            return {"racks": [[{"sku": "rc-c96", "quantity": 2}, {"sku": "rc-c32", "quantity": 1}],
+                              [{"sku": "rc-c96", "quantity": 2}, {"sku": "rc-c32", "quantity": 1}]]}, 180
+
+        provider = Provider("groq", "test-order-model", "https://api.groq.com/openai/v1", "test-key")
+        with patch.object(Provider, "propose_chassis_openai", new=fake_misordered):
+            req = Requirements(**self.requirements, budget_usd=115000)
+            result = asyncio.run(generate_designs(req, retries=1, provider=provider))
+
+        low, bal, head = result["options"]
+        self.assertEqual([o["name"] for o in result["options"]], ["Lowest cost", "Balanced", "Most headroom"])
+        self.assertLessEqual(low["report"].totals.cost, bal["report"].totals.cost)
+        self.assertLessEqual(low["report"].totals.cost, head["report"].totals.cost)
+        self.assertLessEqual(bal["report"].totals.cost, head["report"].totals.cost)
+        self.assertGreaterEqual(head["report"].surviving.cpu, low["report"].surviving.cpu)
+        # Strictly dominated 2x rc-c48 mix ($96,300 / 6.34 kW) must be pruned!
+        for opt in result["options"]:
+            skus = [item.sku for r in opt["design"].racks for item in r.items]
+            self.assertNotIn("rc-c48", skus)
+
+    def test_requirement_advisories_flag_lopsided_and_unrealistic_inputs(self):
+        from backend.design import analyze_advisories, size
+
+        # 1. Low RAM/vCPU + tight storage
+        low_ram = Requirements(
+            project="Lopsided RAM",
+            rack_count=2,
+            budget_usd=75000,
+            rack_power_kw=9,
+            totals={"cpu": 120, "ram_gb": 128, "storage_tb": 2},
+        )
+        ids = {a["id"] for a in analyze_advisories(low_ram)}
+        self.assertIn("low_ram_ratio", ids)
+        self.assertIn("low_storage", ids)
+
+        # 2. Extreme high RAM/vCPU
+        high_ram = Requirements(
+            project="Extreme RAM",
+            rack_count=2,
+            budget_usd=120000,
+            rack_power_kw=9,
+            totals={"cpu": 16, "ram_gb": 2048, "storage_tb": 24},
+        )
+        self.assertIn("high_ram_ratio", {a["id"] for a in analyze_advisories(high_ram)})
+
+        # 3. Hardware-bundled RAM headroom note (user's exact 120c / 768 GB / 24 TB case)
+        user_case = Requirements(
+            project="Branch virtualization",
+            rack_count=2,
+            budget_usd=75000,
+            rack_power_kw=9,
+            totals={"cpu": 120, "ram_gb": 768, "storage_tb": 24},
+        )
+        opts = size(user_case)
+        user_ids = {a["id"] for a in analyze_advisories(user_case, opts)}
+        self.assertIn("bundled_ram_headroom", user_ids)
+
+        # 4. Oversized rack count
+        too_many_racks = Requirements(
+            project="Small load many racks",
+            rack_count=4,
+            budget_usd=120000,
+            rack_power_kw=9,
+            totals={"cpu": 64, "ram_gb": 256, "storage_tb": 16},
+        )
+        self.assertIn("over_allocated_racks", {a["id"] for a in analyze_advisories(too_many_racks)})
+
+        # 5. /api/requirements/estimate includes advisories
+        resp = self.client.post("/api/requirements/estimate", json=user_case.model_dump())
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertIn("bundled_ram_headroom", {a["id"] for a in resp.json().get("advisories", [])})
+
+    def test_balanced_and_headroom_avoid_extreme_overprovisioning(self):
+        from backend.design import size
+
+        req = Requirements(
+            project="Branch virtualization",
+            rack_count=2,
+            cabinet_sku="apc-er6202",
+            budget_usd=75000,
+            rack_power_kw=9,
+            n_plus_one=True,
+            totals={"cpu": 120, "ram_gb": 768, "storage_tb": 24},
+        )
+        low, bal, head = size(req)
+        self.assertTrue(low[2].valid and bal[2].valid and head[2].valid)
+        # Balanced must not jump to 2.5x+ RAM (old buggy code jumped to 2,048 GB / 2.67x!)
+        self.assertLess(bal[2].totals.ram_gb, 768 * 2.2)
+        self.assertLessEqual(low[2].totals.cost, bal[2].totals.cost)
+        self.assertLessEqual(bal[2].totals.cost, head[2].totals.cost)
+
+    def test_qa_edge_fixes_6u_overflow_monotonic_and_infeasible_reconcile(self):
+        from backend.design import analyze_advisories, size
+
+        # 1. Impossible 6U rack emits power_or_space_overflow suggesting 42U
+        tiny_u = Requirements(
+            project="6U impossible",
+            rack_count=1,
+            rack_units=6,
+            budget_usd=200000,
+            rack_power_kw=12,
+            totals={"cpu": 600, "ram_gb": 4096, "storage_tb": 200},
+        )
+        advs = analyze_advisories(tiny_u, size(tiny_u))
+        self.assertIn("power_or_space_overflow", {a["id"] for a in advs})
+        overflow = next(a for a in advs if a["id"] == "power_or_space_overflow")
+        self.assertEqual(overflow["patch"], {"rack_units": 42})
+
+        # 2. Rule-based size() guarantees Lowest <= Balanced <= Most headroom on Cases 23 & 28
+        for kw in (
+            dict(project="Over-racked 5R", rack_count=5, budget_usd=120000, rack_power_kw=9,
+                 totals={"cpu": 48, "ram_gb": 256, "storage_tb": 16}),
+            dict(project="Archive 1000TB", rack_count=2, budget_usd=180000, rack_power_kw=9,
+                 totals={"cpu": 16, "ram_gb": 128, "storage_tb": 1000}),
+        ):
+            costs = [r.totals.cost for _, _, r in size(Requirements(**kw))]
+            self.assertTrue(costs[0] <= costs[1] <= costs[2], f"Non-monotonic costs for {kw['project']}: {costs}")
+
+        # 3. Infeasible budget reconciliation never picks an under-capacity AI draft ahead of a budget-only plan
+        async def fake_under_capacity(self_provider, client, payload):
+            return {"racks": [[{"sku": "rc-c32", "quantity": 1}]]}, 120
+
+        provider = Provider("groq", "test-infeasible-model", "https://api.groq.com/openai/v1", "test-key")
+        with patch.object(Provider, "propose_chassis_openai", new=fake_under_capacity):
+            req = Requirements(
+                project="Infeasible 1R",
+                rack_count=1,
+                cabinet_sku="apc-er6202",
+                budget_usd=28000,
+                rack_power_kw=7,
+                n_plus_one=True,
+                totals={"cpu": 64, "ram_gb": 256, "storage_tb": 40},
+            )
+            res = asyncio.run(generate_designs(req, retries=0, provider=provider))
+        lowest_issues = {i.code for i in res["options"][0]["report"].issues}
+        self.assertEqual(lowest_issues, {"budget"})
