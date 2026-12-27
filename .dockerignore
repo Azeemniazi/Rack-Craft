@@ -1,0 +1,15 @@
+.git
+.env
+**/.env
+**/.env.local
+**/.venv
+**/node_modules
+**/__pycache__
+**/.pytest_cache
+frontend/dist
+data/*.sqlite3*
+tmp
+output
+runtime
+*.pdf
+*.log

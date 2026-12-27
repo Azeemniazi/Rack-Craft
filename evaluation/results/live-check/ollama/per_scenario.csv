@@ -1,0 +1,16 @@
+provider,model,scenario,tier,method,valid,cost_usd,power_kw,latency_ms,repair_attempts,tokens,issues
+ollama,qwen2.5:3b-instruct,edge_small_01,edge_small,Rule-based sizing,True,23550,1.41,26.199,0,,
+ollama,qwen2.5:3b-instruct,edge_small_01,edge_small,Single model attempt,False,78700,4.86,2204.628,0,1199,budget
+ollama,qwen2.5:3b-instruct,edge_small_01,edge_small,Validated model + repair,True,23550,1.41,3072.068,2,3693,
+ollama,qwen2.5:3b-instruct,enterprise_general_01,enterprise_general,Rule-based sizing,True,56500,3.44,44.201,0,,
+ollama,qwen2.5:3b-instruct,enterprise_general_01,enterprise_general,Single model attempt,True,57100,3.38,994.757,0,1131,
+ollama,qwen2.5:3b-instruct,enterprise_general_01,enterprise_general,Validated model + repair,True,57100,3.38,994.757,0,1131,
+ollama,qwen2.5:3b-instruct,high_memory_db_01,high_memory_db,Rule-based sizing,True,71500,4.64,34.019,0,,
+ollama,qwen2.5:3b-instruct,high_memory_db_01,high_memory_db,Single model attempt,False,63300,3.72,1002.632,0,1132,n_plus_one
+ollama,qwen2.5:3b-instruct,high_memory_db_01,high_memory_db,Validated model + repair,False,63300,3.72,2960.553,3,4870,n_plus_one
+ollama,qwen2.5:3b-instruct,storage_dense_01,storage_dense,Rule-based sizing,True,89050,5.35,43.912,0,,
+ollama,qwen2.5:3b-instruct,storage_dense_01,storage_dense,Single model attempt,True,95250,5.19,1398.343,0,1176,
+ollama,qwen2.5:3b-instruct,storage_dense_01,storage_dense,Validated model + repair,True,95250,5.19,1398.343,0,1176,
+ollama,qwen2.5:3b-instruct,constrained_stress_01,constrained_stress,Rule-based sizing,True,89400,5.34,57.479,0,,
+ollama,qwen2.5:3b-instruct,constrained_stress_01,constrained_stress,Single model attempt,True,130200,7.92,2296.903,0,1261,
+ollama,qwen2.5:3b-instruct,constrained_stress_01,constrained_stress,Validated model + repair,True,130200,7.92,2296.903,0,1261,

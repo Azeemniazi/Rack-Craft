@@ -1,0 +1,407 @@
+{
+  "created_at": "2026-12-24T05:58:58.888699+00:00",
+  "provider": "ollama",
+  "model": "qwen2.5:3b-instruct",
+  "mock": false,
+  "cases": 5,
+  "max_retries": 3,
+  "convergence": [
+    3,
+    3,
+    4,
+    4
+  ],
+  "summary": [
+    {
+      "method": "Rule-based sizing",
+      "cases": 5,
+      "valid": 5,
+      "validity_pct": 100.0,
+      "mean_valid_cost_usd": 66000,
+      "mean_valid_power_kw": 4.036,
+      "median_latency_ms": 43.912,
+      "violations": {}
+    },
+    {
+      "method": "Single model attempt",
+      "cases": 5,
+      "valid": 3,
+      "validity_pct": 60.0,
+      "mean_valid_cost_usd": 94183.33,
+      "mean_valid_power_kw": 5.497,
+      "median_latency_ms": 1398.343,
+      "violations": {
+        "budget": 1,
+        "n_plus_one": 1
+      }
+    },
+    {
+      "method": "Validated model + repair",
+      "cases": 5,
+      "valid": 4,
+      "validity_pct": 80.0,
+      "mean_valid_cost_usd": 76525,
+      "mean_valid_power_kw": 4.475,
+      "median_latency_ms": 2296.903,
+      "violations": {
+        "n_plus_one": 1
+      }
+    }
+  ],
+  "tiers": {
+    "edge_small": [
+      {
+        "method": "Rule-based sizing",
+        "cases": 1,
+        "valid": 1,
+        "validity_pct": 100.0,
+        "mean_valid_cost_usd": 23550,
+        "mean_valid_power_kw": 1.41,
+        "median_latency_ms": 26.199,
+        "violations": {}
+      },
+      {
+        "method": "Single model attempt",
+        "cases": 1,
+        "valid": 0,
+        "validity_pct": 0.0,
+        "mean_valid_cost_usd": null,
+        "mean_valid_power_kw": null,
+        "median_latency_ms": 2204.628,
+        "violations": {
+          "budget": 1
+        }
+      },
+      {
+        "method": "Validated model + repair",
+        "cases": 1,
+        "valid": 1,
+        "validity_pct": 100.0,
+        "mean_valid_cost_usd": 23550,
+        "mean_valid_power_kw": 1.41,
+        "median_latency_ms": 3072.068,
+        "violations": {}
+      }
+    ],
+    "enterprise_general": [
+      {
+        "method": "Rule-based sizing",
+        "cases": 1,
+        "valid": 1,
+        "validity_pct": 100.0,
+        "mean_valid_cost_usd": 56500,
+        "mean_valid_power_kw": 3.44,
+        "median_latency_ms": 44.201,
+        "violations": {}
+      },
+      {
+        "method": "Single model attempt",
+        "cases": 1,
+        "valid": 1,
+        "validity_pct": 100.0,
+        "mean_valid_cost_usd": 57100,
+        "mean_valid_power_kw": 3.38,
+        "median_latency_ms": 994.757,
+        "violations": {}
+      },
+      {
+        "method": "Validated model + repair",
+        "cases": 1,
+        "valid": 1,
+        "validity_pct": 100.0,
+        "mean_valid_cost_usd": 57100,
+        "mean_valid_power_kw": 3.38,
+        "median_latency_ms": 994.757,
+        "violations": {}
+      }
+    ],
+    "high_memory_db": [
+      {
+        "method": "Rule-based sizing",
+        "cases": 1,
+        "valid": 1,
+        "validity_pct": 100.0,
+        "mean_valid_cost_usd": 71500,
+        "mean_valid_power_kw": 4.64,
+        "median_latency_ms": 34.019,
+        "violations": {}
+      },
+      {
+        "method": "Single model attempt",
+        "cases": 1,
+        "valid": 0,
+        "validity_pct": 0.0,
+        "mean_valid_cost_usd": null,
+        "mean_valid_power_kw": null,
+        "median_latency_ms": 1002.632,
+        "violations": {
+          "n_plus_one": 1
+        }
+      },
+      {
+        "method": "Validated model + repair",
+        "cases": 1,
+        "valid": 0,
+        "validity_pct": 0.0,
+        "mean_valid_cost_usd": null,
+        "mean_valid_power_kw": null,
+        "median_latency_ms": 2960.553,
+        "violations": {
+          "n_plus_one": 1
+        }
+      }
+    ],
+    "storage_dense": [
+      {
+        "method": "Rule-based sizing",
+        "cases": 1,
+        "valid": 1,
+        "validity_pct": 100.0,
+        "mean_valid_cost_usd": 89050,
+        "mean_valid_power_kw": 5.35,
+        "median_latency_ms": 43.912,
+        "violations": {}
+      },
+      {
+        "method": "Single model attempt",
+        "cases": 1,
+        "valid": 1,
+        "validity_pct": 100.0,
+        "mean_valid_cost_usd": 95250,
+        "mean_valid_power_kw": 5.19,
+        "median_latency_ms": 1398.343,
+        "violations": {}
+      },
+      {
+        "method": "Validated model + repair",
+        "cases": 1,
+        "valid": 1,
+        "validity_pct": 100.0,
+        "mean_valid_cost_usd": 95250,
+        "mean_valid_power_kw": 5.19,
+        "median_latency_ms": 1398.343,
+        "violations": {}
+      }
+    ],
+    "constrained_stress": [
+      {
+        "method": "Rule-based sizing",
+        "cases": 1,
+        "valid": 1,
+        "validity_pct": 100.0,
+        "mean_valid_cost_usd": 89400,
+        "mean_valid_power_kw": 5.34,
+        "median_latency_ms": 57.479,
+        "violations": {}
+      },
+      {
+        "method": "Single model attempt",
+        "cases": 1,
+        "valid": 1,
+        "validity_pct": 100.0,
+        "mean_valid_cost_usd": 130200,
+        "mean_valid_power_kw": 7.92,
+        "median_latency_ms": 2296.903,
+        "violations": {}
+      },
+      {
+        "method": "Validated model + repair",
+        "cases": 1,
+        "valid": 1,
+        "validity_pct": 100.0,
+        "mean_valid_cost_usd": 130200,
+        "mean_valid_power_kw": 7.92,
+        "median_latency_ms": 2296.903,
+        "violations": {}
+      }
+    ]
+  },
+  "rows": [
+    {
+      "scenario": "edge_small_01",
+      "tier": "edge_small",
+      "method": "Rule-based sizing",
+      "valid": true,
+      "cost_usd": 23550,
+      "power_kw": 1.41,
+      "latency_ms": 26.199,
+      "repair_attempts": 0,
+      "tokens": null,
+      "issues": []
+    },
+    {
+      "scenario": "edge_small_01",
+      "tier": "edge_small",
+      "method": "Single model attempt",
+      "valid": false,
+      "cost_usd": 78700,
+      "power_kw": 4.86,
+      "latency_ms": 2204.628,
+      "repair_attempts": 0,
+      "tokens": 1199,
+      "issues": [
+        "budget"
+      ]
+    },
+    {
+      "scenario": "edge_small_01",
+      "tier": "edge_small",
+      "method": "Validated model + repair",
+      "valid": true,
+      "cost_usd": 23550,
+      "power_kw": 1.41,
+      "latency_ms": 3072.068,
+      "repair_attempts": 2,
+      "tokens": 3693,
+      "issues": []
+    },
+    {
+      "scenario": "enterprise_general_01",
+      "tier": "enterprise_general",
+      "method": "Rule-based sizing",
+      "valid": true,
+      "cost_usd": 56500,
+      "power_kw": 3.44,
+      "latency_ms": 44.201,
+      "repair_attempts": 0,
+      "tokens": null,
+      "issues": []
+    },
+    {
+      "scenario": "enterprise_general_01",
+      "tier": "enterprise_general",
+      "method": "Single model attempt",
+      "valid": true,
+      "cost_usd": 57100,
+      "power_kw": 3.38,
+      "latency_ms": 994.757,
+      "repair_attempts": 0,
+      "tokens": 1131,
+      "issues": []
+    },
+    {
+      "scenario": "enterprise_general_01",
+      "tier": "enterprise_general",
+      "method": "Validated model + repair",
+      "valid": true,
+      "cost_usd": 57100,
+      "power_kw": 3.38,
+      "latency_ms": 994.757,
+      "repair_attempts": 0,
+      "tokens": 1131,
+      "issues": []
+    },
+    {
+      "scenario": "high_memory_db_01",
+      "tier": "high_memory_db",
+      "method": "Rule-based sizing",
+      "valid": true,
+      "cost_usd": 71500,
+      "power_kw": 4.64,
+      "latency_ms": 34.019,
+      "repair_attempts": 0,
+      "tokens": null,
+      "issues": []
+    },
+    {
+      "scenario": "high_memory_db_01",
+      "tier": "high_memory_db",
+      "method": "Single model attempt",
+      "valid": false,
+      "cost_usd": 63300,
+      "power_kw": 3.72,
+      "latency_ms": 1002.632,
+      "repair_attempts": 0,
+      "tokens": 1132,
+      "issues": [
+        "n_plus_one"
+      ]
+    },
+    {
+      "scenario": "high_memory_db_01",
+      "tier": "high_memory_db",
+      "method": "Validated model + repair",
+      "valid": false,
+      "cost_usd": 63300,
+      "power_kw": 3.72,
+      "latency_ms": 2960.553,
+      "repair_attempts": 3,
+      "tokens": 4870,
+      "issues": [
+        "n_plus_one"
+      ]
+    },
+    {
+      "scenario": "storage_dense_01",
+      "tier": "storage_dense",
+      "method": "Rule-based sizing",
+      "valid": true,
+      "cost_usd": 89050,
+      "power_kw": 5.35,
+      "latency_ms": 43.912,
+      "repair_attempts": 0,
+      "tokens": null,
+      "issues": []
+    },
+    {
+      "scenario": "storage_dense_01",
+      "tier": "storage_dense",
+      "method": "Single model attempt",
+      "valid": true,
+      "cost_usd": 95250,
+      "power_kw": 5.19,
+      "latency_ms": 1398.343,
+      "repair_attempts": 0,
+      "tokens": 1176,
+      "issues": []
+    },
+    {
+      "scenario": "storage_dense_01",
+      "tier": "storage_dense",
+      "method": "Validated model + repair",
+      "valid": true,
+      "cost_usd": 95250,
+      "power_kw": 5.19,
+      "latency_ms": 1398.343,
+      "repair_attempts": 0,
+      "tokens": 1176,
+      "issues": []
+    },
+    {
+      "scenario": "constrained_stress_01",
+      "tier": "constrained_stress",
+      "method": "Rule-based sizing",
+      "valid": true,
+      "cost_usd": 89400,
+      "power_kw": 5.34,
+      "latency_ms": 57.479,
+      "repair_attempts": 0,
+      "tokens": null,
+      "issues": []
+    },
+    {
+      "scenario": "constrained_stress_01",
+      "tier": "constrained_stress",
+      "method": "Single model attempt",
+      "valid": true,
+      "cost_usd": 130200,
+      "power_kw": 7.92,
+      "latency_ms": 2296.903,
+      "repair_attempts": 0,
+      "tokens": 1261,
+      "issues": []
+    },
+    {
+      "scenario": "constrained_stress_01",
+      "tier": "constrained_stress",
+      "method": "Validated model + repair",
+      "valid": true,
+      "cost_usd": 130200,
+      "power_kw": 7.92,
+      "latency_ms": 2296.903,
+      "repair_attempts": 0,
+      "tokens": 1261,
+      "issues": []
+    }
+  ]
+}

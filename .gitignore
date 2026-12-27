@@ -1,0 +1,13 @@
+__pycache__/
+.pytest_cache/
+.venv/
+.env
+.env.local
+node_modules/
+dist/
+*.log
+*.sqlite3*
+runtime/
+tmp/
+.DS_Store
+Thumbs.db

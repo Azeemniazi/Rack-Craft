@@ -1,0 +1,17 @@
+services:
+  rackcraft:
+    build: .
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8768:8768"
+    environment:
+      LLM_PROVIDER: ${LLM_PROVIDER:-rule-based}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+    volumes:
+      - rackcraft_projects:/var/lib/rackcraft
+
+volumes:
+  rackcraft_projects:
