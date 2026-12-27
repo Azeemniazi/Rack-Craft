@@ -173,6 +173,7 @@ async def _extract_with_llm(text: str, site_max_kw: float, provider: Provider) -
             resp = await client.post(url, json={
                 "model": provider.model,
                 "stream": False,
+                "keep_alive": "15m",
                 "format": "json",
                 "options": {"temperature": 0.1},
                 "messages": [
@@ -207,6 +208,10 @@ async def _extract_with_llm(text: str, site_max_kw: float, provider: Provider) -
             raw = json.loads(_strip_fences(resp.json()["choices"][0]["message"]["content"]))
     if raw.get("preferred_pod") not in {"POD-01", "POD-02", "POD-03", "POD-04"}:
         raw["preferred_pod"] = None
+    if raw.get("network_ports") is None:
+        raw["network_ports"] = 4
+    if raw.get("dual_power") is None:
+        raw["dual_power"] = True
     return ExtractedCustomerNeed.model_validate(raw)
 
 
@@ -500,9 +505,20 @@ async def analyze_customer_request(inp: CustomerRequestInput) -> dict:
         try:
             extracted = await _extract_with_llm(inp.request_text, inp.site_max_kw_per_rack, provider)
         except Exception:
-            extracted = _extract_regex(inp.request_text, inp.site_max_kw_per_rack)
-            used_provider = "rule-based fallback"
-            used_model = "regex-parser"
+            secondary = Provider.fallback()
+            if secondary is not None and (secondary.name, secondary.model) != (provider.name, provider.model):
+                try:
+                    extracted = await _extract_with_llm(inp.request_text, inp.site_max_kw_per_rack, secondary)
+                    used_provider = secondary.name
+                    used_model = secondary.model
+                except Exception:
+                    extracted = _extract_regex(inp.request_text, inp.site_max_kw_per_rack)
+                    used_provider = "rule-based fallback"
+                    used_model = "regex-parser"
+            else:
+                extracted = _extract_regex(inp.request_text, inp.site_max_kw_per_rack)
+                used_provider = "rule-based fallback"
+                used_model = "regex-parser"
 
     cap_kw = extracted.max_kw_per_rack_override or inp.site_max_kw_per_rack
     preferred_pod = inp.preferred_pod or extracted.preferred_pod

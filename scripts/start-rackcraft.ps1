@@ -4,7 +4,7 @@ param(
     [int]$Port = 8768,
     [ValidateRange(1024, 65535)]
     [int]$ModelPort = 11534,
-    [string]$Model = 'qwen2.5:3b-instruct'
+    [string]$Model = 'qwen2.5:7b-instruct'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,6 +23,7 @@ try {
         $env:OLLAMA_CONTEXT_LENGTH = '8192'
         $env:OLLAMA_NUM_PARALLEL = '1'
         $env:OLLAMA_NO_CLOUD = '1'
+        $env:OLLAMA_KEEP_ALIVE = '15m'
         New-Item -ItemType Directory -Path $env:OLLAMA_MODELS -Force | Out-Null
         $tagsUrl = "http://127.0.0.1:$ModelPort/api/tags"
         $tags = $null

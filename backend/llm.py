@@ -202,6 +202,7 @@ class Provider:
         response = await client.post(url, json={
             "model": self.model,
             "stream": False,
+            "keep_alive": "15m",
             "format": "json",
             "options": {"temperature": 0, "num_predict": min(4096, 140 + 95 * len(payload["rack_ids"]))},
             "messages": [
@@ -751,6 +752,7 @@ async def parse_requirements_prompt(prompt: str, provider: Provider | None = Non
                 resp = await client.post(url, json={
                     "model": provider.model,
                     "stream": False,
+                    "keep_alive": "15m",
                     "format": "json",
                     "options": {"temperature": 0.1},
                     "messages": [
@@ -782,6 +784,12 @@ async def parse_requirements_prompt(prompt: str, provider: Provider | None = Non
                 resp.raise_for_status()
                 parsed = json.loads(_strip_fences(resp.json()["choices"][0]["message"]["content"]))
     except (httpx.HTTPError, JSONDecodeError, KeyError, TypeError, ValueError):
+        secondary = Provider.fallback()
+        if secondary is not None and (secondary.name, secondary.model) != (provider.name, provider.model):
+            try:
+                return await parse_requirements_prompt(text, provider=secondary)
+            except Exception:
+                pass
         fallback = _regex_parse_requirements(text)
         fallback["summary"] = fallback["summary"].rstrip(".") + " (AI busy — parsed locally)."
         return fallback
@@ -1218,7 +1226,7 @@ async def copilot_design(
         }
 
     specs = catalogue()
-    allowed_cats = {"compute", "storage"} if provider.name == "ollama" else {"compute", "storage", "accelerator"}
+    allowed_cats = {"compute", "storage", "accelerator"}
     system_prompt = (
         "You are RackCraft's Rack Studio Engineering Copilot. "
         "You either ANSWER a question about the current rack design using the exact provided telemetry, "
@@ -1259,6 +1267,7 @@ async def copilot_design(
                 resp = await client.post(url, json={
                     "model": provider.model,
                     "stream": False,
+                    "keep_alive": "15m",
                     "format": "json",
                     "options": {"temperature": 0.1},
                     "messages": [
