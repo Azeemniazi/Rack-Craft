@@ -197,7 +197,7 @@ async def run_evaluation(request: EvaluationRequest) -> dict:
 async def generate(requirements: Requirements, engine: Literal["configured", "rule-based"] = "configured") -> dict:
     try:
         selected = Provider("rule-based", "rule-based") if engine == "rule-based" else Provider.configured()
-        return await generate_designs(requirements, provider=selected)
+        return await generate_designs(requirements, retries=2, provider=selected, deadline_s=28.0)
     except ValueError as exc:
         raise HTTPException(503, str(exc)) from exc
     except httpx.HTTPError as exc:

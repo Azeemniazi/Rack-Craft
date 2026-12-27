@@ -1,8 +1,9 @@
-async function request(path, body, method = 'POST') {
-  const response = await fetch('/api' + path, body === undefined ? {} : {
+async function request(path, body, method = 'POST', signal) {
+  const response = await fetch('/api' + path, body === undefined ? { signal } : {
     method,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal,
   });
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
@@ -12,8 +13,8 @@ async function request(path, body, method = 'POST') {
   return response;
 }
 
-export async function read(path, body) {
-  return (await request(path, body)).json();
+export async function read(path, body, signal) {
+  return (await request(path, body, 'POST', signal)).json();
 }
 
 export async function update(path, body) {

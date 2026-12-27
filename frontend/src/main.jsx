@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { buildRack, read, remove, update } from './api';
 import Requirements, { initialRequirements } from './Requirements';
@@ -10,6 +10,7 @@ import CatalogView from './CatalogView';
 import CustomerRequest from './CustomerRequest';
 import GuideDrawer from './GuideDrawer';
 import { getRoleInfo } from './equipmentInfo';
+import { AppErrorBoundary } from './ErrorBoundary';
 import {
   ArrowRightIcon,
   BarChartIcon,
@@ -383,10 +384,17 @@ function App() {
   const [report, setReport] = useState(null);
   const [active, setActive] = useState(null);
   const [progress, setProgress] = useState(null);
+  const [assemblySpeed, setAssemblySpeedState] = useState('slow');
+  const [assemblyPaused, setAssemblyPaused] = useState(false);
+  const speedRef = useRef('slow');
+  const pausedRef = useRef(false);
+  const skipRef = useRef(false);
   const [confirmed, setConfirmed] = useState({});
   const [completed, setCompleted] = useState([]);
   const [editHistory, setEditHistory] = useState([]);
   const [busy, setBusy] = useState(false);
+  const [genSeconds, setGenSeconds] = useState(0);
+  const genAbortRef = useRef(null);
   const [error, setError] = useState('');
   const [saved, setSaved] = useState(null);
   const [saveStatus, setSaveStatus] = useState('');
@@ -409,11 +417,35 @@ function App() {
       .catch(() => {});
   }, []);
 
-  async function generate() {
+  function cancelGenerate() {
+    if (genAbortRef.current) {
+      genAbortRef.current.abort();
+      genAbortRef.current = null;
+    }
+    setBusy(false);
+    setGenSeconds(0);
+  }
+
+  async function generate(overrideEngine) {
+    const selectedEngine = typeof overrideEngine === 'string' ? overrideEngine : engine;
+    if (genAbortRef.current) {
+      genAbortRef.current.abort();
+      genAbortRef.current = null;
+    }
+    const controller = new AbortController();
+    genAbortRef.current = controller;
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 42000);
     setBusy(true);
     setError('');
+    setGenSeconds(0);
+    const tickId = window.setInterval(() => setGenSeconds(s => s + 1), 1000);
     try {
-      const result = await read('/designs/generate?engine=' + engine, requirements);
+      const result = await read('/designs/generate?engine=' + selectedEngine, requirements, controller.signal);
+      if (genAbortRef.current !== controller) return;
       setConfiguration(structuredClone(requirements));
       setResults(result);
       setDesign(null);
@@ -423,9 +455,21 @@ function App() {
       setSaveStatus('');
       setTab('compare');
     } catch (err) {
+      if (err.name === 'AbortError') {
+        if (timedOut) {
+          setError('AI generation timed out after 42s. Retry in a moment or switch to Deterministic Rule-Based Sizing for instant results.');
+        }
+        return;
+      }
       setError(err.message);
     } finally {
-      setBusy(false);
+      window.clearTimeout(timeoutId);
+      window.clearInterval(tickId);
+      if (genAbortRef.current === controller) {
+        genAbortRef.current = null;
+        setBusy(false);
+        setGenSeconds(0);
+      }
     }
   }
 
@@ -445,30 +489,180 @@ function App() {
     setTab('studio');
   }
 
-  async function build(id) {
-    if (busy || completed.includes(id)) return;
+  function setAssemblySpeed(next) {
+    speedRef.current = next;
+    setAssemblySpeedState(next);
+  }
+
+  function toggleAssemblyPause() {
+    pausedRef.current = !pausedRef.current;
+    setAssemblyPaused(pausedRef.current);
+  }
+
+  function skipAssembly() {
+    skipRef.current = true;
+    pausedRef.current = false;
+    setAssemblyPaused(false);
+  }
+
+  async function buildRacks(rackIds) {
+    if (busy || !option) return;
+    const targetIds = rackIds.filter(id => !completed.includes(id));
+    if (!targetIds.length) return;
+    const timings = {
+      slow: { targetMs: 550, seatMs: 1250 },
+      normal: { targetMs: 300, seatMs: 700 },
+      fast: { targetMs: 100, seatMs: 240 },
+    };
+    const waitControlled = async (ms) => {
+      let elapsed = 0;
+      while (elapsed < ms) {
+        if (skipRef.current) return;
+        await new Promise(resolve => window.setTimeout(resolve, 40));
+        if (!pausedRef.current) elapsed += 40;
+      }
+    };
+
     setBusy(true);
     setSaveStatus('');
     setError('');
-    const targetRack = option.design.racks.find(rack => rack.id === id);
-    setProgress({ rack: id, index: 0, total: targetRack.items.length });
+    pausedRef.current = false;
+    setAssemblyPaused(false);
+    skipRef.current = false;
+
+    let workingDesign = structuredClone(design);
+    const rackTotal = targetIds.length;
+
     try {
-      await buildRack({ requirements: configuration, design: option.design, current: design, rack_id: id }, event => {
-        if (event.type !== 'placement') return;
-        setDesign(previous => ({
-          ...previous,
-          racks: previous.racks.map(rack => (rack.id === id ? { ...rack, items: [...rack.items, event.item] } : rack)),
-        }));
-        setReport(event.report);
-        setProgress({ rack: id, item: event.item.id, index: event.progress, total: event.total });
-      });
-      setCompleted(previous => (previous.includes(id) ? previous : [...previous, id]));
-      setProgress(null);
+      for (let rIdx = 0; rIdx < targetIds.length; rIdx++) {
+        const id = targetIds[rIdx];
+        const rackStep = rIdx + 1;
+        const targetRack = option.design.racks.find(rack => rack.id === id);
+        if (!targetRack) continue;
+
+        setActive(id);
+        if (rIdx > 0 && !skipRef.current) {
+          setProgress({
+            rack: id,
+            phase: 'switching',
+            item: null,
+            entry: null,
+            index: 0,
+            total: targetRack.items.length,
+            rackStep,
+            rackTotal,
+          });
+          await waitControlled(650);
+        }
+
+        const queue = [];
+        let streamDone = false;
+        let streamError = null;
+        let notify = null;
+        const wake = () => {
+          if (notify) {
+            const fn = notify;
+            notify = null;
+            fn();
+          }
+        };
+
+        setProgress({
+          rack: id,
+          phase: 'targeting',
+          item: null,
+          entry: null,
+          index: 0,
+          total: targetRack.items.length,
+          rackStep,
+          rackTotal,
+        });
+
+        const streamPromise = buildRack(
+          { requirements: configuration, design: option.design, current: workingDesign, rack_id: id },
+          event => {
+            if (event.type !== 'placement') return;
+            queue.push(event);
+            wake();
+          },
+        )
+          .catch(err => {
+            streamError = err;
+          })
+          .finally(() => {
+            streamDone = true;
+            wake();
+          });
+
+        while (!streamDone || queue.length > 0) {
+          if (queue.length === 0) {
+            await new Promise(resolve => { notify = resolve; });
+            continue;
+          }
+          const event = queue.shift();
+          const appendToWorking = () => {
+            workingDesign = {
+              ...workingDesign,
+              racks: workingDesign.racks.map(rack => (
+                rack.id === id ? { ...rack, items: [...rack.items, event.item] } : rack
+              )),
+            };
+            setDesign(workingDesign);
+            setReport(event.report);
+          };
+
+          if (skipRef.current) {
+            appendToWorking();
+            continue;
+          }
+
+          const currentTiming = timings[speedRef.current] || timings.slow;
+          setProgress({
+            rack: id,
+            phase: 'targeting',
+            item: event.item.id,
+            entry: event.item,
+            index: event.progress,
+            total: event.total,
+            rackStep,
+            rackTotal,
+          });
+          await waitControlled(currentTiming.targetMs);
+
+          appendToWorking();
+          setProgress({
+            rack: id,
+            phase: 'seating',
+            item: event.item.id,
+            entry: event.item,
+            index: event.progress,
+            total: event.total,
+            rackStep,
+            rackTotal,
+          });
+          if (!skipRef.current) {
+            await waitControlled((timings[speedRef.current] || timings.slow).seatMs);
+          }
+        }
+        await streamPromise;
+        if (streamError) throw streamError;
+        setCompleted(previous => (previous.includes(id) ? previous : [...previous, id]));
+      }
     } catch (err) {
       setError(err.message);
     } finally {
+      pausedRef.current = false;
+      setAssemblyPaused(false);
+      skipRef.current = false;
+      setProgress(null);
       setBusy(false);
     }
+  }
+
+  function buildAllRacks() {
+    if (!design) return;
+    const unbuilt = design.racks.filter(r => !completed.includes(r.id)).map(r => r.id);
+    if (unbuilt.length) buildRacks(unbuilt);
   }
 
   async function quickFillAll() {
@@ -792,6 +986,9 @@ function App() {
             value={requirements}
             onChange={setRequirements}
             onGenerate={generate}
+            onCancelGenerate={cancelGenerate}
+            onGenerateRuleBased={() => generate('rule-based')}
+            genSeconds={genSeconds}
             busy={busy}
             scenarios={scenarios}
             catalog={catalog}
@@ -821,7 +1018,13 @@ function App() {
             report={report}
             progress={progress}
             busy={busy}
-            onBuild={build}
+            assemblySpeed={assemblySpeed}
+            setAssemblySpeed={setAssemblySpeed}
+            assemblyPaused={assemblyPaused}
+            onTogglePause={toggleAssemblyPause}
+            onSkipAssembly={skipAssembly}
+            onBuild={id => buildRacks([id])}
+            onBuildAll={buildAllRacks}
             onQuickFillAll={quickFillAll}
             onApplyFixedDesign={applyFixedDesign}
             onFinish={finishManual}
@@ -869,4 +1072,8 @@ function App() {
   );
 }
 
-createRoot(document.getElementById('root')).render(<App />);
+createRoot(document.getElementById('root')).render(
+  <AppErrorBoundary>
+    <App />
+  </AppErrorBoundary>
+);

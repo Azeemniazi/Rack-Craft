@@ -1,5 +1,7 @@
-import React, { lazy, Suspense, useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { read } from './api';
+import Hall3D from './Hall3D';
+import { Hall3DBoundary } from './ErrorBoundary';
 import {
   AlertTriangleIcon,
   ArrowRightIcon,
@@ -19,8 +21,6 @@ import {
   StorageIcon,
   UndoIcon,
 } from './Icons';
-
-const Hall3D = lazy(() => import('./Hall3D'));
 
 const EXAMPLE_REQUESTS = [
   {
@@ -146,7 +146,7 @@ function FloorHighlightPanel({
 
       <div className="hall-stage intake-hall-stage">
         {view === '3d' ? (
-          <Suspense fallback={<div className="hall-loading">Loading 3D STDC Main POD Hall…</div>}>
+          <Hall3DBoundary resetKey={resetKey} onSwitch2D={() => setView('plan')}>
             <Hall3D
               floor={floor}
               suggestions={suggestions}
@@ -158,7 +158,7 @@ function FloorHighlightPanel({
               onSelect={setSelectedId}
               resetKey={`${resetKey}-${focusKey}`}
             />
-          </Suspense>
+          </Hall3DBoundary>
         ) : (
           <div className="floor-map" style={{ aspectRatio: width / depth }} aria-label="STDC first floor suggested placement">
             {floor.objects.map(obj => {

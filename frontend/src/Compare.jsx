@@ -104,6 +104,13 @@ export default function Compare({ results, requirements, catalog, onSelect }) {
             <strong>Step guide:</strong> Each option includes servers plus required infrastructure (switches, PDUs, cabinets). Click <em>Open in Rack Studio</em> on your preferred option to see every chassis and its role.
           </div>
 
+          {results.warning && (
+            <div className="warning-box" role="status" style={{ marginBottom: '12px' }}>
+              <strong><AlertTriangleIcon size={14} /> AI fallback active</strong>
+              <p>{results.warning}</p>
+            </div>
+          )}
+
           <div className="compare-grid">
             {options.map(option => {
               const isRecommended = option.name === 'Balanced' && option.valid;

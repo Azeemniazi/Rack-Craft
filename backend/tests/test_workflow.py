@@ -287,6 +287,18 @@ class RackCraftWorkflowTest(unittest.TestCase):
         self.assertEqual(req["mode"], "profiles")
         self.assertEqual(len(req["profiles"]), 2)
 
+        parsed_totals = asyncio.run(parse_requirements_prompt(
+            "2-rack cluster with 512 vCPU, 2 TB RAM, 80 TB storage under $100k, 7 kW per rack, N+1 and dual switches",
+            provider=Provider("rule-based", "rule-based"),
+        ))
+        req2 = parsed_totals["requirements"]
+        self.assertEqual(req2["mode"], "totals")
+        self.assertEqual(req2["totals"]["cpu"], 512)
+        self.assertEqual(req2["totals"]["ram_gb"], 2048)
+        self.assertEqual(req2["totals"]["storage_tb"], 80.0)
+        self.assertEqual(req2["budget_usd"], 100000)
+        self.assertEqual(req2["rack_power_kw"], 7)
+
     def test_fix_draft_design_repairs_and_returns_diff(self):
         from backend.llm import fix_draft_design
         req = Requirements(**self.requirements)
@@ -374,3 +386,22 @@ class RackCraftWorkflowTest(unittest.TestCase):
                 self.assertEqual(fetched.json()["state"]["total_power_kw"], 20.0)
                 self.assertEqual(self.client.delete(f"/api/colocation/reservations/{rid}").status_code, 200)
                 self.assertEqual(self.client.get(f"/api/colocation/reservations/{rid}").status_code, 404)
+
+    def test_groq_rate_limit_falls_back_gracefully_without_502(self):
+        import httpx
+
+        req_obj = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+        resp_obj = httpx.Response(429, request=req_obj, headers={"retry-after": "30"}, text="Rate limit exceeded")
+
+        async def fake_rate_limited(self_provider, client, payload):
+            raise httpx.HTTPStatusError("429 Too Many Requests", request=req_obj, response=resp_obj)
+
+        mock_provider = Provider("groq", "openai/gpt-oss-120b", "https://api.groq.com/openai/v1", "test-key")
+        with patch.object(Provider, "configured", return_value=mock_provider), \
+             patch.object(Provider, "propose_chassis_openai", new=fake_rate_limited):
+            res = self.client.post("/api/designs/generate?engine=configured", json=self.requirements)
+        self.assertEqual(res.status_code, 200, res.text)
+        data = res.json()
+        self.assertEqual(len(data["options"]), 3)
+        self.assertTrue(all(opt["valid"] for opt in data["options"]))
+        self.assertTrue(data["warning"])

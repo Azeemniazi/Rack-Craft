@@ -145,6 +145,13 @@ export const PlayIcon = p => (
   </Svg>
 );
 
+export const PauseIcon = p => (
+  <Svg {...p}>
+    <rect x="6" y="4" width="4" height="16" rx="1" />
+    <rect x="14" y="4" width="4" height="16" rx="1" />
+  </Svg>
+);
+
 export const ZapIcon = p => (
   <Svg {...p}>
     <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" />

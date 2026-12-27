@@ -88,7 +88,7 @@ function StylizedRackStack({ rackCount = 2 }) {
 }
 
 export default function Requirements({
-  value, onChange, onGenerate, busy, scenarios = [], catalog = {}, engines, engine, setEngine,
+  value, onChange, onGenerate, onCancelGenerate, onGenerateRuleBased, genSeconds = 0, busy, scenarios = [], catalog = {}, engines, engine, setEngine,
 }) {
   const [brief, setBrief] = useState('');
   const [parsing, setParsing] = useState(false);
@@ -498,12 +498,28 @@ export default function Requirements({
           <button className="primary generate" disabled={busy}>
             {busy ? (
               <span className="btn-loading">
-                <span className="spinner" /> {engine === 'configured' ? 'Generating & validating with AI…' : 'Sizing designs…'}
+                <span className="spinner" /> {engine === 'configured'
+                  ? `Generating & validating with AI… (${genSeconds}s)`
+                  : `Sizing designs… (${genSeconds}s)`}
               </span>
             ) : (
               <>Generate designs <ArrowRightIcon size={18} /></>
             )}
           </button>
+          {busy && (onCancelGenerate || (engine === 'configured' && onGenerateRuleBased)) && (
+            <div className="actions" style={{ marginTop: '8px', justifyContent: 'space-between', gap: '8px' }}>
+              {onCancelGenerate && (
+                <button type="button" className="secondary" style={{ flex: 1 }} onClick={onCancelGenerate}>
+                  Cancel
+                </button>
+              )}
+              {engine === 'configured' && onGenerateRuleBased && (
+                <button type="button" className="secondary" style={{ flex: 1 }} onClick={onGenerateRuleBased}>
+                  Use Instant Rule-Based
+                </button>
+              )}
+            </div>
+          )}
         </aside>
       </form>
     </section>

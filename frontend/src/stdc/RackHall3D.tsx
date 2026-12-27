@@ -334,7 +334,8 @@ function RackFleetOverlays({ racks, filters, selected, allocation, hoveredCode, 
       mesh.computeBoundingSphere()
     }
   }, [allocation, cleanFocus, filters, hoveredCode, mutedColor, racks, selected, statusColors])
-  return <group name="rack-fleet-overlays">
+  if (racks.length === 0) return null
+  return <group key={racks.length} name="rack-fleet-overlays">
     <instancedMesh ref={bars} args={[undefined, undefined, racks.length]} renderOrder={3}><boxGeometry args={[1, 1, 1]} /><meshBasicMaterial vertexColors toneMapped={false} /></instancedMesh>
     <instancedMesh ref={beacons} args={[undefined, undefined, racks.length]} renderOrder={3}><cylinderGeometry args={[.052, .052, .026, 12]} /><meshBasicMaterial vertexColors toneMapped={false} /></instancedMesh>
     <instancedMesh ref={dimmers} args={[undefined, undefined, racks.length]} renderOrder={2}><boxGeometry args={[1, 1, 1]} /><meshBasicMaterial color={cleanFocus ? '#dde6e8' : '#dce5e8'} transparent opacity={cleanFocus ? .26 : .065} depthWrite={false} /></instancedMesh>
@@ -362,7 +363,7 @@ function DetailedRackFleet({ twin, filters, selected, allocation, hoveredCode, c
   }, [scene])
   const racks = useMemo(() => twin.objects.filter(item => item.kind === 'rack'), [twin.objects])
 
-  return <><Merged meshes={asset.meshes} limit={Math.max(1, racks.length)} frames={1} castShadow receiveShadow>
+  return <><Merged key={racks.length} meshes={asset.meshes} limit={Math.max(1, racks.length)} frames={1} castShadow receiveShadow>
     {(...instances) => <>{racks.map(item => {
       const allocationSelected = Boolean(item.rackId && allocation?.selectedRackIds.includes(item.rackId))
       const allocationEligible = Boolean(item.rackId && allocation?.eligibleRackIds.includes(item.rackId))
@@ -449,7 +450,7 @@ function InstancedBoxes({ instances, color, metalness, roughness, castShadow = f
     mesh.current.computeBoundingSphere()
   }, [instances])
   if (!instances.length) return null
-  return <instancedMesh ref={mesh} args={[undefined, undefined, instances.length]} castShadow={castShadow} receiveShadow={receiveShadow} name={name}>
+  return <instancedMesh key={instances.length} ref={mesh} args={[undefined, undefined, instances.length]} castShadow={castShadow} receiveShadow={receiveShadow} name={name}>
     <boxGeometry args={[1, 1, 1]} />
     <meshStandardMaterial color={color} metalness={metalness} roughness={roughness} />
   </instancedMesh>
@@ -646,29 +647,49 @@ function CustomerBeams({ items, height }: { items: DigitalTwinObject[]; height: 
 function OverviewPostProcessing() {
   const { gl, scene, camera, size } = useThree()
   const composer = useMemo(() => {
-    const pipeline = new EffectComposer(gl)
-    pipeline.addPass(new RenderPass(scene, camera))
-    const aoScale = .67
-    const ambientOcclusion = new GTAOPass(scene, camera, Math.max(1, Math.floor(size.width * aoScale)), Math.max(1, Math.floor(size.height * aoScale)))
-    const resizeAmbientOcclusion = ambientOcclusion.setSize.bind(ambientOcclusion)
-    ambientOcclusion.setSize = (width: number, height: number) => resizeAmbientOcclusion(Math.max(1, Math.floor(width * aoScale)), Math.max(1, Math.floor(height * aoScale)))
-    ambientOcclusion.blendIntensity = .72
-    ambientOcclusion.updateGtaoMaterial({ radius: .34, distanceExponent: 1.45, thickness: 1.25, distanceFallOff: .76, samples: 12, screenSpaceRadius: false })
-    ambientOcclusion.updatePdMaterial({ radius: 4, radiusExponent: 1.5, rings: 2, samples: 8 })
-    pipeline.addPass(ambientOcclusion)
-    // Keep bloom above the luminance reached by walls and floor so orbiting into a
-    // specular angle cannot turn the whole hall into a white veil. Only LEDs and
-    // explicitly emissive indicators cross this threshold.
-    pipeline.addPass(new UnrealBloomPass(new Vector2(size.width, size.height), .045, .18, 2.65))
-    pipeline.addPass(new OutputPass())
-    return pipeline
+    if (size.width < 2 || size.height < 2) return null
+    try {
+      const pipeline = new EffectComposer(gl)
+      pipeline.addPass(new RenderPass(scene, camera))
+      const aoScale = .67
+      const ambientOcclusion = new GTAOPass(scene, camera, Math.max(1, Math.floor(size.width * aoScale)), Math.max(1, Math.floor(size.height * aoScale)))
+      const resizeAmbientOcclusion = ambientOcclusion.setSize.bind(ambientOcclusion)
+      ambientOcclusion.setSize = (width: number, height: number) => resizeAmbientOcclusion(Math.max(1, Math.floor(width * aoScale)), Math.max(1, Math.floor(height * aoScale)))
+      ambientOcclusion.blendIntensity = .72
+      ambientOcclusion.updateGtaoMaterial({ radius: .34, distanceExponent: 1.45, thickness: 1.25, distanceFallOff: .76, samples: 12, screenSpaceRadius: false })
+      ambientOcclusion.updatePdMaterial({ radius: 4, radiusExponent: 1.5, rings: 2, samples: 8 })
+      pipeline.addPass(ambientOcclusion)
+      // Keep bloom above the luminance reached by walls and floor so orbiting into a
+      // specular angle cannot turn the whole hall into a white veil. Only LEDs and
+      // explicitly emissive indicators cross this threshold.
+      pipeline.addPass(new UnrealBloomPass(new Vector2(size.width, size.height), .045, .18, 2.65))
+      pipeline.addPass(new OutputPass())
+      return pipeline
+    } catch {
+      return null
+    }
   }, [camera, gl, scene, size.height, size.width])
   useEffect(() => {
-    composer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5))
-    composer.setSize(size.width, size.height)
+    if (!composer || size.width < 2 || size.height < 2) return
+    try {
+      composer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5))
+      composer.setSize(size.width, size.height)
+    } catch {
+      // Fall back to direct gl.render in useFrame
+    }
   }, [composer, size.height, size.width])
-  useEffect(() => () => composer.dispose(), [composer])
-  useFrame((_, delta) => composer.render(delta), 1)
+  useEffect(() => () => { try { composer?.dispose() } catch { /* ignore */ } }, [composer])
+  useFrame((_, delta) => {
+    if (!composer) {
+      gl.render(scene, camera)
+      return
+    }
+    try {
+      composer.render(delta)
+    } catch {
+      gl.render(scene, camera)
+    }
+  }, 1)
   return null
 }
 
@@ -1020,7 +1041,11 @@ export function RackHall3D({ twin, mode, quality = 'balanced', visualMode = 'sta
       ) : (
         <ExploreController twin={sceneTwin} arcadeActive={arcadeActive} arcadePaused={arcadePaused} mouseSensitivity={mouseSensitivity} headBob={headBob} onFocus={onFocus} onSelect={onSelect} onArcadeButton={onArcadeButton} />
       )}
-      {mode === 'overview' && visualMode === 'standard' && effectiveQuality === 'high' && !incidentData && <OverviewPostProcessing />}
+      {mode === 'overview' && visualMode === 'standard' && effectiveQuality === 'high' && !incidentData && (
+        <ModelErrorBoundary fallback={null}>
+          <OverviewPostProcessing />
+        </ModelErrorBoundary>
+      )}
     </Canvas>
     {!safeGraphics && mode === 'overview' && sceneProfile.fallbackReason && <div className="twin-quality-fallback" role="status">Balanced rendering active · device protection</div>}
     {showPerformanceOverlay && performanceSample && <output className="twin-performance-overlay" aria-label="Digital twin rendering performance"><b>{Math.round(performanceSample.fps)} FPS</b><span>{performanceSample.frameMs.toFixed(1)} ms</span><span>{performanceSample.drawCalls} calls</span><span>{Math.round(performanceSample.triangles / 1000)}k tris</span><span>{performanceSample.textures} tex</span></output>}

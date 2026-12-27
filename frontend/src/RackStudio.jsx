@@ -6,6 +6,7 @@ import {
   ArrowRightIcon,
   BoltIcon,
   CheckCircleIcon,
+  PauseIcon,
   PlayIcon,
   PlusIcon,
   SearchIcon,
@@ -96,7 +97,8 @@ function issueChips(issues) {
 
 export default function RackStudio({
   design, requirements, active, setActive, catalog, rackUnits, report, progress, busy,
-  onBuild, onQuickFillAll, onApplyFixedDesign, onFinish, onChange, onUndoEdit, canUndoEdit, onClearRack, onFloor,
+  assemblySpeed = 'slow', setAssemblySpeed, assemblyPaused = false, onTogglePause, onSkipAssembly,
+  onBuild, onBuildAll, onQuickFillAll, onApplyFixedDesign, onFinish, onChange, onUndoEdit, canUndoEdit, onClearRack, onFloor,
   completed, confirmed,
 }) {
   const [drag, setDrag] = useState(null);
@@ -109,8 +111,11 @@ export default function RackStudio({
   const [aiFixing, setAiFixing] = useState(false);
   const [fixPreview, setFixPreview] = useState(null);
   const [fixError, setFixError] = useState('');
+  const stageRef = useRef(null);
   const viewport = useRef(null);
+  const railRef = useRef(null);
   const latestChassis = useRef(null);
+  const prevProgressRack = useRef(null);
   const rack = design.racks.find(item => item.id === active) || design.racks[0];
   const values = report?.racks[rack.id];
   const picked = rack.items.find(item => item.id === selected);
@@ -118,6 +123,11 @@ export default function RackStudio({
     (filter === 'All' || spec.category === filter) &&
     `${spec.name} ${spec.id}`.toLowerCase().includes(search.trim().toLowerCase()));
   const activeDrag = drag && catalog[drag.sku];
+  const isAssembling = busy && progress?.rack === rack.id;
+  const assemblingEntry = isAssembling && progress?.entry ? progress.entry : null;
+  const assemblingSpec = assemblingEntry ? catalog[assemblingEntry.sku] : null;
+  const seatDurationMap = { slow: '1.05s', normal: '0.6s', fast: '0.22s' };
+  const seatDurationCss = seatDurationMap[assemblySpeed] || '1.05s';
 
   useEffect(() => { setSelected(null); setDrag(null); setHoverU(null); }, [rack.id]);
   useEffect(() => {
@@ -129,16 +139,34 @@ export default function RackStudio({
     if (report?.valid) setFixPreview(null);
   }, [report]);
   useEffect(() => {
-    const container = viewport.current;
-    const chassis = latestChassis.current;
-    if (!container || !chassis || progress?.rack !== rack.id) return;
-    const windowBounds = container.getBoundingClientRect();
-    const chassisBounds = chassis.getBoundingClientRect();
-    if (chassisBounds.bottom > windowBounds.bottom || chassisBounds.top < windowBounds.top) {
-      const offset = chassisBounds.top - windowBounds.top - container.clientHeight / 3;
-      container.scrollTo({ top: container.scrollTop + offset, behavior: 'instant' });
+    if (isAssembling && progress?.phase === 'seating' && progress?.item) {
+      setSelected(progress.item);
     }
-  }, [progress, rack.id]);
+  }, [isAssembling, progress?.phase, progress?.item]);
+  useEffect(() => {
+    const activeRack = progress?.rack || null;
+    if (activeRack && activeRack !== prevProgressRack.current) {
+      stageRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    prevProgressRack.current = activeRack;
+  }, [progress?.rack]);
+  useEffect(() => {
+    const container = viewport.current;
+    if (!isAssembling || !assemblingEntry) return;
+    if (assemblingEntry.start_u === null) {
+      railRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      return;
+    }
+    if (!container) return;
+    const span = assemblingSpec?.u || 1;
+    const midU = assemblingEntry.start_u + Math.floor((span - 1) / 2);
+    const targetEl = container.querySelector(`[data-u="${midU}"]`) || latestChassis.current;
+    if (!targetEl) return;
+    const containerRect = container.getBoundingClientRect();
+    const targetRect = targetEl.getBoundingClientRect();
+    const offset = targetRect.top - containerRect.top - container.clientHeight / 2 + targetRect.height / 2;
+    container.scrollTo({ top: Math.max(0, container.scrollTop + offset), behavior: 'smooth' });
+  }, [progress?.item, progress?.phase, rack.id, isAssembling, assemblingEntry, assemblingSpec]);
 
   function moveOrAdd(data, start) {
     if (!data || busy) return;
@@ -184,7 +212,21 @@ export default function RackStudio({
 
   const warnings = report?.issues?.filter(issue => issue.rack_id === null || issue.rack_id === rack.id) || [];
   const allIssues = report?.issues || [];
-  const chips = issueChips(allIssues);
+  const unbuiltRacks = design.racks.filter(r => !completed.includes(r.id));
+  const nextUnbuilt = unbuiltRacks[0] || null;
+  const allBuilt = unbuiltRacks.length === 0;
+  const builtIds = new Set(completed);
+  const expectedIncompleteCodes = new Set(['capacity', 'n_plus_one']);
+  const filterPartialIssues = issuesList => (
+    allBuilt ? issuesList : issuesList.filter(i => {
+      if (expectedIncompleteCodes.has(i.code)) return false;
+      if (i.code === 'infrastructure' && i.rack_id && !builtIds.has(i.rack_id)) return false;
+      return true;
+    })
+  );
+  const realIssues = filterPartialIssues(allIssues);
+  const realWarnings = filterPartialIssues(warnings);
+  const chips = issueChips(realIssues);
   const demand = normalizedDemand(requirements);
   const budgetLimit = requirements?.budget_usd || 0;
   const totalCost = report?.totals?.cost || 0;
@@ -247,8 +289,11 @@ export default function RackStudio({
     return 'cool';
   }
 
-  // AI Draft Fix copilot
-  const hasFixableIssues = allIssues.length > 0 && !allIssues.some(i => i.physical);
+  // AI Draft Fix copilot — only for real violations (over budget / power / shortfalls after all racks built)
+  const hasFixableIssues = (
+    (allBuilt && allIssues.length > 0 && !allIssues.some(i => i.physical)) ||
+    (!allBuilt && realIssues.length > 0 && !realIssues.some(i => i.physical))
+  );
   async function requestAiFix() {
     setAiFixing(true);
     setFixError('');
@@ -270,9 +315,7 @@ export default function RackStudio({
   ];
 
   const isRackBuilt = completed.includes(rack.id);
-  const allBuilt = completed.length === design.racks.length;
   const isAllValid = report && allIssues.length === 0;
-  const isAssembling = busy && progress?.rack === rack.id;
 
   return (
     <section className="fade-in">
@@ -322,15 +365,46 @@ export default function RackStudio({
             </span>
           </div>
           <div className="actions">
+            {setAssemblySpeed && (
+              <div className="assembly-speed-group" role="group" aria-label="Assembly animation speed">
+                {[
+                  ['slow', 'Slow'],
+                  ['normal', 'Normal'],
+                  ['fast', 'Fast'],
+                ].map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    className={assemblySpeed === val ? 'selected' : ''}
+                    aria-pressed={assemblySpeed === val}
+                    onClick={() => setAssemblySpeed(val)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
             {rack.items.some(item => item.start_u !== null) && (
               <button className="secondary" onClick={() => onFinish(rack.id)} disabled={busy}>
                 Mark {rack.id} ready
               </button>
             )}
-            <button className="primary" onClick={() => onBuild(rack.id)} disabled={busy}>
-              <PlayIcon size={15} />
-              {isAssembling ? `Assembling ${progress.index}/${progress.total}…` : `Assemble ${rack.id} live`}
-            </button>
+            {unbuiltRacks.length > 1 && onBuildAll ? (
+              <>
+                <button className="secondary" onClick={() => onBuild(rack.id)} disabled={busy}>
+                  <PlayIcon size={14} /> Assemble {rack.id} only
+                </button>
+                <button className="primary" onClick={onBuildAll} disabled={busy}>
+                  <PlayIcon size={15} />
+                  {isAssembling ? `Assembling ${progress.index}/${progress.total}…` : `Assemble all ${unbuiltRacks.length} racks live`}
+                </button>
+              </>
+            ) : (
+              <button className="primary" onClick={() => onBuild(rack.id)} disabled={busy}>
+                <PlayIcon size={15} />
+                {isAssembling ? `Assembling ${progress.index}/${progress.total}…` : `Assemble ${rack.id} live`}
+              </button>
+            )}
           </div>
         </div>
       ) : (
@@ -340,13 +414,26 @@ export default function RackStudio({
             <span>
               {allBuilt
                 ? 'All racks are populated. Customize via drag-and-drop or continue to STDC Floor placement.'
-                : `${completed.length} of ${design.racks.length} racks built. Select the next rack tab or place built racks on the STDC Floor.`}
+                : `${completed.length} of ${design.racks.length} racks built. Continue with ${nextUnbuilt.id} to complete the cluster.`}
             </span>
           </div>
           <div className="actions">
-            <button className="primary" onClick={onFloor} disabled={busy}>
-              Place on STDC Floor <ArrowRightIcon size={15} />
-            </button>
+            {!allBuilt && nextUnbuilt ? (
+              <>
+                {unbuiltRacks.length > 1 && onBuildAll && (
+                  <button className="secondary" onClick={onBuildAll} disabled={busy}>
+                    Assemble remaining ({unbuiltRacks.length})
+                  </button>
+                )}
+                <button className="primary" onClick={() => onBuild(nextUnbuilt.id)} disabled={busy}>
+                  <PlayIcon size={15} /> Assemble {nextUnbuilt.id} live
+                </button>
+              </>
+            ) : (
+              <button className="primary" onClick={onFloor} disabled={busy}>
+                Place on STDC Floor <ArrowRightIcon size={15} />
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -443,7 +530,7 @@ export default function RackStudio({
           </div>
         </aside>
 
-        <div className="rack-stage panel">
+        <div ref={stageRef} className={'rack-stage panel' + (isAssembling ? ' assembling' : '')}>
           <div className="stage-header">
             <strong>{rack.id}</strong>
             <div className="stage-controls">
@@ -479,27 +566,154 @@ export default function RackStudio({
               </span>
             </div>
           )}
+          {isAssembling && progress?.phase === 'switching' && (
+            <div className="assembly-spotlight switching" aria-live="polite">
+              <div className="spotlight-top">
+                <div className="spotlight-status">
+                  <span className="spotlight-step">Rack {progress.rackStep} of {progress.rackTotal}</span>
+                  <span className="pill blue">Switching racks</span>
+                  {assemblyPaused && <span className="pill amber">Paused</span>}
+                </div>
+                <div className="spotlight-controls">
+                  {onTogglePause && (
+                    <button type="button" className="mini-toggle" onClick={onTogglePause}>
+                      {assemblyPaused ? <><PlayIcon size={12} /> Resume</> : <><PauseIcon size={12} /> Pause</>}
+                    </button>
+                  )}
+                  {onSkipAssembly && (
+                    <button type="button" className="mini-toggle" onClick={onSkipAssembly}>
+                      <ZapIcon size={12} /> Finish now
+                    </button>
+                  )}
+                </div>
+              </div>
+              <p className="spotlight-switch-msg">
+                Rack {progress.rackStep - 1} complete — switching to {rack.id} ({progress.rackStep} of {progress.rackTotal})…
+              </p>
+            </div>
+          )}
+          {isAssembling && assemblingSpec && (() => {
+            const role = getRoleInfo(assemblingSpec.category);
+            const startU = assemblingEntry.start_u;
+            const endU = startU !== null ? startU + assemblingSpec.u - 1 : null;
+            const uLabel = startU !== null
+              ? (assemblingSpec.u > 1 ? `U${startU}–U${endU}` : `U${startU}`)
+              : '0U Cabinet Rail';
+            const phaseLabel = startU === null
+              ? '0U Cabinet Rail'
+              : progress.phase === 'targeting'
+                ? `Target Lock · ${uLabel}`
+                : `Mounting into rails · ${uLabel}`;
+            const pct = progress.total ? Math.round((progress.index / progress.total) * 100) : 0;
+            return (
+              <div className={`assembly-spotlight ${progress.phase || 'seating'}`} aria-live="polite">
+                <div className="spotlight-top">
+                  <div className="spotlight-status">
+                    <span className="spotlight-step">
+                      {progress.rackTotal > 1 ? `Rack ${progress.rackStep}/${progress.rackTotal} · ` : ''}Installing {progress.index} of {progress.total}
+                    </span>
+                    <span className={`pill ${progress.phase === 'targeting' ? 'amber' : 'mint'}`}>{phaseLabel}</span>
+                    {assemblyPaused && <span className="pill amber">Paused</span>}
+                  </div>
+                  <div className="spotlight-controls">
+                    {setAssemblySpeed && (
+                      <div className="assembly-speed-group compact" role="group" aria-label="Playback speed">
+                        {[
+                          ['slow', 'Slow'],
+                          ['normal', 'Normal'],
+                          ['fast', 'Fast'],
+                        ].map(([val, label]) => (
+                          <button
+                            key={val}
+                            type="button"
+                            className={assemblySpeed === val ? 'selected' : ''}
+                            aria-pressed={assemblySpeed === val}
+                            onClick={() => setAssemblySpeed(val)}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {onTogglePause && (
+                      <button type="button" className="mini-toggle" onClick={onTogglePause}>
+                        {assemblyPaused ? <><PlayIcon size={12} /> Resume</> : <><PauseIcon size={12} /> Pause</>}
+                      </button>
+                    )}
+                    {onSkipAssembly && (
+                      <button type="button" className="mini-toggle" onClick={onSkipAssembly}>
+                        <ZapIcon size={12} /> Finish now
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="spotlight-progress" aria-hidden="true">
+                  <i style={{ width: `${pct}%` }} />
+                </div>
+                <div className="spotlight-body">
+                  <div className="spotlight-chassis">
+                    <Chassis spec={assemblingSpec} />
+                  </div>
+                  <div className="spotlight-info">
+                    <div className="spotlight-title-row">
+                      <span className={`role-pill ${role.colorClass}`}>{role.label}</span>
+                      <strong>{assemblingSpec.name}</strong>
+                      <span className="mono">{uLabel}</span>
+                    </div>
+                    <p>{role.purpose} <span>{role.placementRule}</span></p>
+                    <small>{specSummary(assemblingSpec)} · {formatMoney(assemblingSpec.price)}</small>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
           <div className="rack-scroll" ref={viewport}>
             <div className="cabinet-brand">RACKCRAFT</div>
-            <div className={'cabinet' + (drag ? ' dragging' : '')} style={{ '--rack-units': rackUnits }}>
-              {Array.from({ length: rackUnits }, (_, index) => rackUnits - index).map((u, index) => (
-                <div
-                  key={u}
-                  className="rack-slot"
-                  style={{ gridRow: index + 1 }}
-                  onDragOver={event => { event.preventDefault(); setHoverU(u); }}
-                  onDrop={event => {
-                    event.preventDefault();
-                    if (drag) {
-                      const targetU = Math.max(1, Math.min(rackUnits - catalog[drag.sku].u + 1, u - catalog[drag.sku].u + 1));
-                      moveOrAdd(drag, targetU);
-                    }
-                    clearDrag();
-                  }}
-                >
-                  <span>U{String(u).padStart(2, '0')}</span>
-                </div>
-              ))}
+            <div
+              className={'cabinet' + (drag ? ' dragging' : '') + (isAssembling ? ' assembling' : '')}
+              style={{ '--rack-units': rackUnits, '--seat-duration': seatDurationCss }}
+            >
+              {Array.from({ length: rackUnits }, (_, index) => rackUnits - index).map((u, index) => {
+                const isTargetU = isAssembling &&
+                  assemblingEntry?.start_u !== null &&
+                  assemblingSpec &&
+                  u >= assemblingEntry.start_u &&
+                  u < assemblingEntry.start_u + assemblingSpec.u;
+                return (
+                  <div
+                    key={u}
+                    data-u={u}
+                    className={'rack-slot' + (isTargetU ? ' target-u' : '')}
+                    style={{ gridRow: index + 1 }}
+                    onDragOver={event => { event.preventDefault(); setHoverU(u); }}
+                    onDrop={event => {
+                      event.preventDefault();
+                      if (drag) {
+                        const targetU = Math.max(1, Math.min(rackUnits - catalog[drag.sku].u + 1, u - catalog[drag.sku].u + 1));
+                        moveOrAdd(drag, targetU);
+                      }
+                      clearDrag();
+                    }}
+                  >
+                    <span>U{String(u).padStart(2, '0')}</span>
+                  </div>
+                );
+              })}
+              {isAssembling && progress?.phase === 'targeting' && assemblingEntry?.start_u !== null && assemblingSpec && (() => {
+                const tStart = assemblingEntry.start_u;
+                const tEnd = tStart + assemblingSpec.u - 1;
+                const tRow = rackUnits - tStart - assemblingSpec.u + 2;
+                return (
+                  <div
+                    className="assembly-target"
+                    style={{ gridRow: `${tRow} / span ${assemblingSpec.u}` }}
+                  >
+                    <span>
+                      Locking U{tStart}{assemblingSpec.u > 1 ? `–U${tEnd}` : ''} · {assemblingSpec.name}
+                    </span>
+                  </div>
+                );
+              })()}
               {previewU !== null && activeDrag && (
                 <div
                   className={'drop-preview ' + (invalidDrop ? 'invalid' : '')}
@@ -562,7 +776,10 @@ export default function RackStudio({
               <strong>{btuHr.toLocaleString()} BTU/hr · {coolingTons} tons</strong>
             </div>
           )}
-          <div className="rail">
+          <div
+            ref={railRef}
+            className={'rail' + (isAssembling && assemblingEntry?.start_u === null ? ' assembling-0u' : '')}
+          >
             <span>Cabinet &amp; vertical equipment</span>
             {rack.items.filter(item => item.start_u === null).length === 0 ? (
               <small className="muted-note">No enclosure or 0U vertical PDU installed yet.</small>
@@ -570,7 +787,10 @@ export default function RackStudio({
               rack.items.filter(item => item.start_u === null).map(item => (
                 <button
                   key={item.id}
-                  className={selected === item.id ? 'selected' : ''}
+                  className={
+                    (selected === item.id ? 'selected ' : '') +
+                    (isAssembling && progress?.item === item.id ? 'installing-0u' : '')
+                  }
                   onClick={() => setSelected(item.id)}
                 >
                   {catalog[item.sku].name}
@@ -584,39 +804,56 @@ export default function RackStudio({
           <div className="inspector-head">
             <h2>Design inspector</h2>
             {report && (
-              <span className={'pill ' + (isAllValid ? 'mint' : 'amber')}>
-                {isAllValid ? 'Valid design' : 'Draft · Review'}
-              </span>
+              busy ? (
+                <span className="pill blue">Assembling…</span>
+              ) : !allBuilt && realIssues.length === 0 ? (
+                <span className="pill blue">Building · {completed.length}/{design.racks.length} racks</span>
+              ) : (
+                <span className={'pill ' + (isAllValid ? 'mint' : 'amber')}>
+                  {isAllValid ? 'Valid design' : 'Draft · Review'}
+                </span>
+              )
             )}
           </div>
 
           {report && (
-            <div className={'status-strip ' + (isAllValid ? 'ok' : 'warn')} aria-live="polite">
-              <strong>
-                {isAllValid ? (
-                  <><CheckCircleIcon size={14} /> Meets all capacity, power, N+1 and budget limits.</>
-                ) : busy ? (
-                  'Assembly in progress…'
-                ) : (
-                  <><AlertTriangleIcon size={14} /> Draft requires review before approval.</>
-                )}
-              </strong>
-              {chips.length > 0 && (
-                <div className="issue-chips">
-                  {chips.map(chip => <span key={chip} className="pill amber">{chip}</span>)}
-                </div>
-              )}
-              {hasFixableIssues && onApplyFixedDesign && (
-                <button
-                  type="button"
-                  className="primary ai-fix-btn"
-                  disabled={busy || aiFixing}
-                  onClick={requestAiFix}
-                >
-                  <SparklesIcon size={14} /> {aiFixing ? 'AI analyzing draft…' : 'Fix Draft with AI'}
+            !allBuilt && !busy && realIssues.length === 0 && nextUnbuilt ? (
+              <div className="status-strip info" aria-live="polite">
+                <strong>
+                  {completed.length} of {design.racks.length} racks assembled. Assemble {nextUnbuilt.id} to complete full capacity &amp; N+1 checks.
+                </strong>
+                <button type="button" className="primary" onClick={() => onBuild(nextUnbuilt.id)}>
+                  <PlayIcon size={14} /> Assemble {nextUnbuilt.id} live
                 </button>
-              )}
-            </div>
+              </div>
+            ) : (
+              <div className={'status-strip ' + (isAllValid ? 'ok' : (busy || (!allBuilt && realIssues.length === 0) ? 'info' : 'warn'))} aria-live="polite">
+                <strong>
+                  {isAllValid ? (
+                    <><CheckCircleIcon size={14} /> Meets all capacity, power, N+1 and budget limits.</>
+                  ) : busy ? (
+                    'Assembly in progress…'
+                  ) : (
+                    <><AlertTriangleIcon size={14} /> Draft requires review before approval.</>
+                  )}
+                </strong>
+                {chips.length > 0 && (
+                  <div className="issue-chips">
+                    {chips.map(chip => <span key={chip} className="pill amber">{chip}</span>)}
+                  </div>
+                )}
+                {hasFixableIssues && onApplyFixedDesign && (
+                  <button
+                    type="button"
+                    className="primary ai-fix-btn"
+                    disabled={busy || aiFixing}
+                    onClick={requestAiFix}
+                  >
+                    <SparklesIcon size={14} /> {aiFixing ? 'AI analyzing draft…' : 'Fix Draft with AI'}
+                  </button>
+                )}
+              </div>
+            )
           )}
 
           {fixError && <div className="warning-box" role="alert">{fixError}</div>}
@@ -781,11 +1018,11 @@ export default function RackStudio({
             )}
           </div>
 
-          {warnings.length > 0 && (
+          {realWarnings.length > 0 && (
             <div className="warning-box" aria-live="polite">
               <strong>{busy ? 'Assembly in progress' : 'Active checks'}</strong>
-              <ul>{warnings.slice(0, 5).map((issue, index) => <li key={index}>{issue.message}</li>)}</ul>
-              {warnings.length > 5 && <span>{warnings.length - 5} more checks in Bill of Materials.</span>}
+              <ul>{realWarnings.slice(0, 5).map((issue, index) => <li key={index}>{issue.message}</li>)}</ul>
+              {realWarnings.length > 5 && <span>{realWarnings.length - 5} more checks in Bill of Materials.</span>}
             </div>
           )}
 

@@ -122,7 +122,7 @@ class Provider:
         return json.loads(_strip_fences(result["choices"][0]["message"]["content"])), result.get("usage", {}).get("total_tokens")
 
     async def propose_chassis_openai(self, client: httpx.AsyncClient, payload: dict) -> tuple[dict, int | None]:
-        """Compact OpenAI-compatible chassis proposal with automatic HTTP 429 backoff."""
+        """Compact OpenAI-compatible chassis proposal with bounded HTTP 429 backoff."""
         url = self.base_url + "/chat/completions"
         headers = {"Authorization": f"Bearer {self.key}"} if self.key else {}
         body = {
@@ -135,22 +135,30 @@ class Provider:
             ],
         }
         response = None
-        backoffs = (2.5, 5.0, 8.0, 12.0)
-        for attempt in range(5):
+        backoffs = (1.5, 3.0)
+        for attempt in range(3):
             response = await client.post(url, headers=headers, json=body)
             if response.status_code == 400 and "response_format" in body and "json" in response.text.lower():
                 # Some reasoning models on Groq occasionally fail strict json_object validation;
                 # retry once without strict mode and extract JSON defensively via _strip_fences.
                 body = {k: v for k, v in body.items() if k != "response_format"}
                 continue
-            if response.status_code not in {429, 500, 502, 503, 504} or attempt == 4:
+            if response.status_code == 429:
+                body_lower = (response.text or "").lower()
+                if "per day" in body_lower or "tpd" in body_lower or "rpd" in body_lower:
+                    break
+                retry_after = response.headers.get("retry-after")
+                try:
+                    delay = float(retry_after) if retry_after else backoffs[min(attempt, len(backoffs) - 1)]
+                except ValueError:
+                    delay = backoffs[min(attempt, len(backoffs) - 1)]
+                if delay > 6.0 or attempt == 2:
+                    break
+                await asyncio.sleep(delay)
+                continue
+            if response.status_code not in {500, 502, 503, 504} or attempt == 2:
                 break
-            retry_after = response.headers.get("retry-after")
-            try:
-                delay = min(15.0, float(retry_after)) if retry_after else backoffs[attempt]
-            except ValueError:
-                delay = backoffs[attempt]
-            await asyncio.sleep(delay)
+            await asyncio.sleep(backoffs[min(attempt, len(backoffs) - 1)])
         response.raise_for_status()
         result = response.json()
         tokens = result.get("usage", {}).get("total_tokens")
@@ -173,6 +181,26 @@ class Provider:
         data = response.json()
         tokens = sum(data.get(key, 0) for key in ("prompt_eval_count", "eval_count")) or None
         return json.loads(_strip_fences(data["message"]["content"])), tokens
+
+
+def _compatible_chassis_catalog(requirements: Requirements, allowed_categories: set[str]) -> list[dict]:
+    """Return compact server chassis entries that fit the selected cabinet's mounting depth."""
+    specs = catalogue()
+    enclosure = specs.get(requirements.cabinet_sku, {})
+    max_rail = enclosure.get("rail_depth_m", float("inf"))
+    keys = ("id", "category", "u", "cpu", "ram_gb", "storage_tb", "watts", "price")
+    compatible = [
+        {key: spec[key] for key in keys}
+        for spec in specs.values()
+        if spec["category"] in allowed_categories and spec.get("depth_m", 0) <= max_rail
+    ]
+    if compatible:
+        return compatible
+    return [
+        {key: spec[key] for key in keys}
+        for spec in specs.values()
+        if spec["category"] in allowed_categories
+    ]
 
 
 def _chassis_layout(requirements: Requirements, proposal: dict) -> Design:
@@ -287,30 +315,70 @@ def serialize_option(name: str, design: Design, report: Report, trace: list[dict
             "repair_trace": trace}
 
 
-async def generate_designs(requirements: Requirements, retries: int = 3,
-                           provider: Provider | None = None) -> dict:
+async def generate_designs(requirements: Requirements, retries: int = 2,
+                           provider: Provider | None = None,
+                           deadline_s: float = 28.0) -> dict:
     provider = provider or Provider.configured()
     baseline = await asyncio.to_thread(size, requirements)
+    warning: str | None = None
     if provider.name == "rule-based":
         options = [serialize_option(*entry, []) for entry in baseline]
     else:
-        async with httpx.AsyncClient(timeout=90.0) as client:
+        deadline = perf_counter() + deadline_s if provider.name != "mock" else None
+        provider_failed = False
+        fallback_count = 0
+        async with httpx.AsyncClient(timeout=22.0) as client:
             if provider.name in {"ollama", "groq"}:
-                options = [await _generate_option(client, provider, requirements, entry, retries)
-                           for entry in baseline]
+                options = []
+                for entry in baseline:
+                    if provider_failed or (deadline is not None and perf_counter() > deadline):
+                        fallback_count += 1
+                        options.append(serialize_option(entry[0], entry[1], entry[2], []) | {
+                            "source": "rule-based fallback",
+                            "initial_attempt": {"valid": False, "metrics": None},
+                            "provider_error": "skipped after rate limit or deadline",
+                        })
+                        continue
+                    opt = await _generate_option(client, provider, requirements, entry, retries, deadline=deadline)
+                    if opt.get("provider_error") or opt.get("source") == "rule-based fallback":
+                        fallback_count += 1
+                        if opt.get("provider_error"):
+                            provider_failed = True
+                    options.append(opt)
             else:
                 options = await asyncio.gather(*[
-                    _generate_option(client, provider, requirements, entry, retries)
+                    _generate_option(client, provider, requirements, entry, retries, deadline=deadline)
                     for entry in baseline
                 ])
+                fallback_count = sum(
+                    1 for opt in options
+                    if opt.get("provider_error") or opt.get("source") == "rule-based fallback"
+                )
+        if fallback_count and provider.name != "mock":
+            label = provider.name.title()
+            warning = (
+                f"{label} API rate limit or timeout reached — showing verified deterministic designs "
+                "for affected options. Retry AI in ~30s or continue with these verified plans."
+            )
     return {"demand": requirements.demand(), "provider": provider.name,
-            "model": provider.model, "options": options,
+            "model": provider.model, "options": options, "warning": warning,
             "baseline": serialize_option("Rule-based reference", *baseline[1][1:], [])
             if provider.name != "rule-based" else None}
 
 
-async def _generate_option(client, provider, requirements, baseline, retries):
+def _describe_http_error(exc: httpx.HTTPError) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        if exc.response.status_code == 429:
+            return "429 rate limit"
+        return f"HTTP {exc.response.status_code}"
+    if isinstance(exc, httpx.TimeoutException):
+        return "timeout"
+    return "provider unreachable"
+
+
+async def _generate_option(client, provider, requirements, baseline, retries, deadline: float | None = None):
     name, baseline_design, baseline_report = baseline
+    effective_retries = min(retries, 1) if not baseline_report.valid else retries
     payload = {
         "strategy": name,
         "requirements": requirements.model_dump(exclude={"project", "profiles", "totals"}),
@@ -321,14 +389,15 @@ async def _generate_option(client, provider, requirements, baseline, retries):
     use_chassis_contract = provider.name in {"ollama", "groq", "xai", "openai", "gemini"}
     if use_chassis_contract:
         allowed_categories = {"compute", "storage"} if provider.name == "ollama" else {"compute", "storage", "accelerator"}
-        payload["catalogue"] = [
-            {key: spec[key] for key in ("id", "category", "u", "cpu", "ram_gb", "storage_tb", "watts", "price")}
-            for spec in catalogue().values() if spec["category"] in allowed_categories
-        ]
+        payload["catalogue"] = _compatible_chassis_catalog(requirements, allowed_categories)
     trace = []
     best = None
     first = None
-    for attempt in range(retries + 1):
+    provider_error = None
+    for attempt in range(effective_retries + 1):
+        if deadline is not None and perf_counter() > deadline:
+            provider_error = provider_error or "timeout"
+            break
         started = perf_counter()
         tokens = None
         try:
@@ -360,6 +429,11 @@ async def _generate_option(client, provider, requirements, baseline, retries):
             previous = _chassis_counts(candidate) if use_chassis_contract else candidate.model_dump()
             feedback = _repair_feedback(requirements, candidate, report)
             payload.update(previous_design=previous, issues=diagnostics, feedback=feedback)
+        except httpx.HTTPError as exc:
+            provider_error = _describe_http_error(exc)
+            diagnostics = [{"code": "provider_error", "message": f"AI provider error: {provider_error}."}]
+            trace.append({"attempt": attempt + 1, "valid": False, "issues": diagnostics})
+            break
         except (JSONDecodeError, ValidationError, KeyError, TypeError, ValueError):
             diagnostics = [{"code": "response_format", "message": "Return the specified design JSON and rack IDs."}]
             trace.append({"attempt": attempt + 1, "valid": False, "issues": diagnostics})
@@ -379,9 +453,11 @@ async def _generate_option(client, provider, requirements, baseline, retries):
     if best is None:
         return serialize_option(name, baseline_design, baseline_report, trace) | {
             "source": "rule-based fallback", "initial_attempt": first,
+            "provider_error": provider_error,
         }
     return serialize_option(name, best[1], best[2], trace) | {
         "source": provider.name, "initial_attempt": first,
+        "provider_error": provider_error,
     }
 
 
@@ -441,7 +517,12 @@ def _regex_parse_requirements(prompt: str) -> dict:
         cpu_m = re.search(r"(\d+)\s*(?:vcpu|cores?)", text)
         ram_tb_m = re.search(r"(\d+(?:\.\d+)?)\s*tb\s*(?:ram|memory)", text)
         ram_gb_m = re.search(r"(\d+)\s*gb\s*(?:ram|memory)", text)
-        stor_m = re.search(r"(\d+(?:\.\d+)?)\s*tb(?:\s*(?:storage|disk|nvme|raw))?", text)
+        stor_explicit = re.search(r"(\d+(?:\.\d+)?)\s*tb\s*(?:storage|disk|nvme|raw|ssd|hdd)", text)
+        stor_fallback = next(
+            (m for m in re.finditer(r"(\d+(?:\.\d+)?)\s*tb(?!\s*(?:ram|memory))", text)),
+            None,
+        )
+        stor_m = stor_explicit or stor_fallback
         cpu = max(16, int(cpu_m.group(1))) if cpu_m else (256 if "db" in text or "database" in text else 192)
         ram_gb = (
             int(round(float(ram_tb_m.group(1)) * 1024)) if ram_tb_m
@@ -449,8 +530,6 @@ def _regex_parse_requirements(prompt: str) -> dict:
             else (1536 if "memory" in text or "db" in text or "database" in text else 768)
         )
         storage_tb = float(stor_m.group(1)) if stor_m else (120.0 if "storage" in text else 24.0)
-        if ram_tb_m and stor_m and ram_tb_m.start() == stor_m.start():
-            storage_tb = 40.0
         req = Requirements(
             project="Custom compute brief",
             mode="totals",
@@ -501,40 +580,47 @@ async def parse_requirements_prompt(prompt: str, provider: Provider | None = Non
         "n_plus_one (bool, default true), dual_network (bool), ups (bool), "
         "summary (1 crisp sentence explaining what you extracted)."
     )
-    async with httpx.AsyncClient(timeout=45.0) as client:
-        if provider.name == "ollama":
-            url = provider.base_url.removesuffix("/v1") + "/api/chat"
-            resp = await client.post(url, json={
-                "model": provider.model,
-                "stream": False,
-                "format": "json",
-                "options": {"temperature": 0.1},
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": text},
-                ],
-            })
-            resp.raise_for_status()
-            parsed = json.loads(_strip_fences(resp.json()["message"]["content"]))
-        else:
-            url = provider.base_url + "/chat/completions"
-            headers = {"Authorization": f"Bearer {provider.key}"} if provider.key else {}
-            resp = None
-            for attempt in range(3):
-                resp = await client.post(url, headers=headers, json={
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            if provider.name == "ollama":
+                url = provider.base_url.removesuffix("/v1") + "/api/chat"
+                resp = await client.post(url, json={
                     "model": provider.model,
-                    "temperature": 0.1,
-                    "response_format": {"type": "json_object"},
+                    "stream": False,
+                    "format": "json",
+                    "options": {"temperature": 0.1},
                     "messages": [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": text},
                     ],
                 })
-                if resp.status_code not in {429, 500, 502, 503, 504} or attempt == 2:
-                    break
-                await asyncio.sleep(2.0 * (attempt + 1))
-            resp.raise_for_status()
-            parsed = json.loads(_strip_fences(resp.json()["choices"][0]["message"]["content"]))
+                resp.raise_for_status()
+                parsed = json.loads(_strip_fences(resp.json()["message"]["content"]))
+            else:
+                url = provider.base_url + "/chat/completions"
+                headers = {"Authorization": f"Bearer {provider.key}"} if provider.key else {}
+                resp = None
+                for attempt in range(2):
+                    resp = await client.post(url, headers=headers, json={
+                        "model": provider.model,
+                        "temperature": 0.1,
+                        "response_format": {"type": "json_object"},
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": text},
+                        ],
+                    })
+                    if resp.status_code == 400 and "json" in (resp.text or "").lower():
+                        break
+                    if resp.status_code not in {429, 500, 502, 503, 504} or attempt == 1:
+                        break
+                    await asyncio.sleep(1.5)
+                resp.raise_for_status()
+                parsed = json.loads(_strip_fences(resp.json()["choices"][0]["message"]["content"]))
+    except (httpx.HTTPError, JSONDecodeError, KeyError, TypeError, ValueError):
+        fallback = _regex_parse_requirements(text)
+        fallback["summary"] = fallback["summary"].rstrip(".") + " (AI busy — parsed locally)."
+        return fallback
 
     summary = str(parsed.pop("summary", "") or "").strip() or "Workload brief parsed."
     # Normalize fallback totals/profiles cleanly so Pydantic validation succeeds
@@ -618,16 +704,15 @@ async def fix_draft_design(
         "previous_design": _chassis_counts(current),
         "issues": [issue.model_dump() for issue in current_report.issues],
         "feedback": _repair_feedback(requirements, current, current_report),
-        "catalogue": [
-            {key: spec[key] for key in ("id", "category", "u", "cpu", "ram_gb", "storage_tb", "watts", "price")}
-            for spec in catalogue().values()
-            if spec["category"] in ({"compute", "storage"} if provider.name == "ollama" else {"compute", "storage", "accelerator"})
-        ],
+        "catalogue": _compatible_chassis_catalog(
+            requirements,
+            {"compute", "storage"} if provider.name == "ollama" else {"compute", "storage", "accelerator"},
+        ),
     }
 
     trace = []
     best = None
-    async with httpx.AsyncClient(timeout=90.0) as client:
+    async with httpx.AsyncClient(timeout=22.0) as client:
         for attempt in range(retries + 1):
             t0 = perf_counter()
             tokens = None
@@ -651,6 +736,12 @@ async def fix_draft_design(
                     issues=diagnostics,
                     feedback=_repair_feedback(requirements, candidate, report),
                 )
+            except httpx.HTTPError as exc:
+                reason = _describe_http_error(exc)
+                diagnostics = [{"code": "provider_error", "message": f"AI provider error: {reason}."}]
+                trace.append({"attempt": attempt + 1, "valid": False, "issues": diagnostics,
+                              "latency_ms": round((perf_counter() - t0) * 1000, 1), "tokens": tokens})
+                break
             except (JSONDecodeError, ValidationError, KeyError, TypeError, ValueError):
                 diagnostics = [{"code": "response_format", "message": "Return valid chassis JSON for every rack."}]
                 trace.append({"attempt": attempt + 1, "valid": False, "issues": diagnostics,

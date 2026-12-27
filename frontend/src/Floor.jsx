@@ -1,6 +1,8 @@
-import React, { lazy, Suspense, useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { read } from './api';
 import { formatMoney } from './RackStudio';
+import Hall3D from './Hall3D';
+import { Hall3DBoundary } from './ErrorBoundary';
 import {
   AlertTriangleIcon,
   ArrowRightIcon,
@@ -13,8 +15,6 @@ import {
   UndoIcon,
   XIcon,
 } from './Icons';
-
-const Hall3D = lazy(() => import('./Hall3D'));
 
 export default function Floor({
   floor, design, catalog = {}, completed, plannedReport, report, confirmed, onConfirm, onUndo, onNextStudio, onNextBom,
@@ -248,7 +248,7 @@ export default function Floor({
 
           <div className="hall-stage">
             {view === '3d' ? (
-              <Suspense fallback={<div className="hall-loading">Loading 3D STDC Main POD Hall…</div>}>
+              <Hall3DBoundary resetKey={resetKey} onSwitch2D={() => setView('plan')}>
                 <Hall3D
                   floor={floor}
                   suggestions={suggestions}
@@ -260,7 +260,7 @@ export default function Floor({
                   onSelect={setSelectedId}
                   resetKey={`${resetKey}-${focusAllKey}`}
                 />
-              </Suspense>
+              </Hall3DBoundary>
             ) : (
               <div className="floor-map" style={{ aspectRatio: width / depth }} aria-label="STDC first floor layout">
                 {floor.objects.map(obj => {
